@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Phone, ShieldAlert, Lock, Volume2, Volume1, VolumeX } from 'lucide-react';
-import { type AlertPayload, type GeoPoint } from '../core/argoEngine';
+import { DEVICE_ID, type AlertPayload, type GeoPoint } from '../core/argoEngine';
 import { hapticConfirm, hapticTap } from '../utils/haptics';
 import { type SirenMode } from '../utils/webSiren';
 import {
@@ -12,6 +12,7 @@ import { SlideToEvacuate } from './SlideToEvacuate';
 export type EmulatorScreen = 'standby' | 'screen1' | 'screen2';
 
 interface AndroidEmulatorProps {
+  deviceId?: string;
   screen: EmulatorScreen;
   activeAlert: AlertPayload | null;
   userLocation: GeoPoint;
@@ -29,6 +30,7 @@ interface AndroidEmulatorProps {
 }
 
 export function AndroidEmulator({
+  deviceId = DEVICE_ID,
   screen,
   activeAlert,
   userLocation,
@@ -69,7 +71,7 @@ export function AndroidEmulator({
       <div
         data-testid="android-emulator-frame"
         data-screen={screen}
-        className="relative isolate z-0 flex h-[560px] w-[300px] sm:h-[670px] sm:w-[332px] flex-col overflow-hidden rounded-[32px] sm:rounded-[36px] border-[5px] sm:border-[6px] border-[#262E3D] bg-[#090B0E] shadow-2xl"
+        className="relative isolate z-0 flex h-[530px] w-[296px] sm:h-[590px] sm:w-[316px] xl:h-[620px] xl:w-[328px] flex-col overflow-hidden rounded-[32px] sm:rounded-[34px] border-[5px] border-[#262E3D] bg-[#090B0E] shadow-2xl"
       >
         {/* Top hardware speaker notch */}
         <div
@@ -342,6 +344,8 @@ export function AndroidEmulator({
 
       {/* Quiet caption below device */}
       <div className="mt-3 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{deviceId}</span>
+        <span aria-hidden="true">·</span>
         <span>com.argo.alert</span>
         <span aria-hidden="true">·</span>
         <span>

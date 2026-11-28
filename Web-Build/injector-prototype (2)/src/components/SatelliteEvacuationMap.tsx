@@ -18,11 +18,21 @@ export type MapLayerMode = 'satellite' | 'street' | 'schematic';
 
 export type DeviceStatus = 'IDLE' | 'ALERTED' | 'EVACUATING' | 'CHECKED_IN' | 'ESCALATED';
 
+export interface MapDeviceMarker {
+  id: string;
+  location: GeoPoint;
+  status: DeviceStatus;
+  selected?: boolean;
+}
+
 interface SatelliteEvacuationMapProps {
+  deviceId?: string;
   userLocation: GeoPoint;
   gpsAccuracyM?: number | null;
   gpsSource?: 'live' | 'manual' | 'preset';
   deviceStatus?: DeviceStatus;
+  devices?: MapDeviceMarker[];
+  onSelectDevice?: (deviceId: string) => void;
   activeAlert: AlertPayload | null;
   previewRegion?: AlertRegion | null;
   compact?: boolean;
@@ -58,10 +68,13 @@ function escapeHtml(value: string): string {
 }
 
 export function SatelliteEvacuationMap({
+  deviceId = DEVICE_ID,
   userLocation,
   gpsAccuracyM = null,
   gpsSource = 'preset',
   deviceStatus = 'IDLE',
+  devices,
+  onSelectDevice,
   activeAlert,
   previewRegion = null,
   compact = false,
@@ -80,12 +93,14 @@ export function SatelliteEvacuationMap({
   const lastFitKeyRef = useRef<string>('');
   const lastCenteredLocationRef = useRef<GeoPoint | null>(null);
   const onMapClickRef = useRef(onMapClickGps);
+  const onSelectDeviceRef = useRef(onSelectDevice);
   const allowClickRef = useRef(allowMapClickToSetGps);
 
   useEffect(() => {
     onMapClickRef.current = onMapClickGps;
+    onSelectDeviceRef.current = onSelectDevice;
     allowClickRef.current = allowMapClickToSetGps;
-  }, [onMapClickGps, allowMapClickToSetGps]);
+  }, [onMapClickGps, onSelectDevice, allowMapClickToSetGps]);
 
   const nearest = useMemo(() => {
     if (!activeAlert) return null;
@@ -243,12 +258,16 @@ export function SatelliteEvacuationMap({
 
       // Fit bounds BEFORE binding permanent tooltips so map.getCenter() reflects final viewport
       const routeAndShelterPts: [number, number][] = [[userLocation.lat, userLocation.lon]];
+      if (devices) {
+        devices.forEach((d) => routeAndShelterPts.push([d.location.lat, d.location.lon]));
+      }
       activeAlert.shelters.forEach((sh) => {
         routeAndShelterPts.push([sh.lat, sh.lon]);
         sh.route?.forEach((pt) => routeAndShelterPts.push(pt));
       });
 
-      const shelterKey = `${activeAlert.alert_id}:${activeAlert.shelters.map((s) => `${s.lat},${s.lon}`).join(';')}`;
+      const deviceKey = devices ? devices.map((d) => `${d.id}@${d.location.lat.toFixed(3)},${d.location.lon.toFixed(3)}`).join('|') : deviceId;
+      const shelterKey = `${activeAlert.alert_id}:${deviceKey}:${activeAlert.shelters.map((s) => `${s.lat},${s.lon}`).join(';')}`;
       const prevLoc = lastCenteredLocationRef.current;
       const gpsJumpKm = prevLoc
         ? haversineKm(prevLoc.lat, prevLoc.lon, userLocation.lat, userLocation.lon)
@@ -322,6 +341,34 @@ export function SatelliteEvacuationMap({
 
         fitPoints.push([sh.lat, sh.lon]);
       });
+      // Secondary device evacuation vectors to their nearest shelters (when multi-device fleet is active)
+      if (devices && devices.length > 1 && activeAlert.shelters.length > 0) {
+        devices.forEach((dev) => {
+          if (dev.selected) return;
+          const distToCenter = haversineKm(
+            dev.location.lat,
+            dev.location.lon,
+            activeAlert.region.center.lat,
+            activeAlert.region.center.lon,
+          );
+          if (distToCenter > activeAlert.region.radius_km) return;
+          const devNearest = findNearestShelter(dev.location.lat, dev.location.lon, activeAlert.shelters);
+          if (devNearest) {
+            L.polyline(
+              [
+                [dev.location.lat, dev.location.lon],
+                [devNearest.shelter.lat, devNearest.shelter.lon],
+              ],
+              {
+                color: '#38bdf8',
+                weight: 2,
+                dashArray: '5 5',
+                opacity: 0.75,
+              },
+            ).addTo(overlayGroup);
+          }
+        });
+      }
     } else {
       if (previewRegion) {
         L.circle([previewRegion.center.lat, previewRegion.center.lon], {
@@ -334,7 +381,7 @@ export function SatelliteEvacuationMap({
         }).addTo(overlayGroup);
       }
 
-      const standbyKey = 'standby';
+      const standbyKey = devices && devices.length > 1 ? `standby:${devices.length}` : 'standby';
       const prevLoc = lastCenteredLocationRef.current;
       const gpsJumpKm = prevLoc
         ? haversineKm(prevLoc.lat, prevLoc.lon, userLocation.lat, userLocation.lon)
@@ -343,7 +390,12 @@ export function SatelliteEvacuationMap({
       if (standbyKey !== lastFitKeyRef.current) {
         lastFitKeyRef.current = standbyKey;
         lastCenteredLocationRef.current = userLocation;
-        map.setView([userLocation.lat, userLocation.lon], 14, { animate: false });
+        if (devices && devices.length > 1) {
+          const devBounds = L.latLngBounds(devices.map((d) => [d.location.lat, d.location.lon]));
+          map.fitBounds(devBounds, { padding: compact ? [28, 28] : [48, 48], maxZoom: 14, animate: false });
+        } else {
+          map.setView([userLocation.lat, userLocation.lon], 14, { animate: false });
+        }
       } else if (gpsJumpKm > 1.5) {
         lastCenteredLocationRef.current = userLocation;
         map.panTo([userLocation.lat, userLocation.lon], { animate: false });
@@ -360,32 +412,60 @@ export function SatelliteEvacuationMap({
       }).addTo(overlayGroup);
     }
 
-    const gpsMarkerColor = STATUS_COLOR[deviceStatus];
-    const gpsTooltip = `${DEVICE_ID} · ${deviceStatus}${
-      deviceStatus === 'ESCALATED' ? ' (RESCUE NEEDED)' : ''
-    }`;
-    const gpsDirection: L.Direction =
-      nearest && nearest.shelter.lat >= userLocation.lat ? 'bottom' : 'top';
-    L.circleMarker([userLocation.lat, userLocation.lon], {
-      radius: compact ? 8 : 10,
-      color: '#ffffff',
-      weight: 2.5,
-      fillColor: gpsMarkerColor,
-      fillOpacity: 1,
-    })
-      .bindTooltip(escapeHtml(gpsTooltip), {
+    const fleetToRender: MapDeviceMarker[] =
+      devices && devices.length > 0
+        ? devices
+        : [{ id: deviceId, location: userLocation, status: deviceStatus, selected: true }];
+
+    fleetToRender.forEach((dev) => {
+      const isSelected = dev.selected ?? dev.id === deviceId;
+      const markerColor = STATUS_COLOR[dev.status];
+      const markerTooltip = `${dev.id} · ${dev.status}${
+        dev.status === 'ESCALATED' ? ' (RESCUE NEEDED)' : ''
+      }`;
+      const markerDirection: L.Direction =
+        isSelected && nearest && nearest.shelter.lat >= dev.location.lat ? 'bottom' : 'top';
+
+      if (isSelected && fleetToRender.length > 1) {
+        L.circleMarker([dev.location.lat, dev.location.lon], {
+          radius: compact ? 11 : 14,
+          color: '#facc15',
+          weight: 2,
+          fillOpacity: 0,
+        }).addTo(overlayGroup);
+      }
+
+      const marker = L.circleMarker([dev.location.lat, dev.location.lon], {
+        radius: isSelected ? (compact ? 8 : 10) : compact ? 6 : 8,
+        color: '#ffffff',
+        weight: isSelected ? 2.5 : 2,
+        fillColor: markerColor,
+        fillOpacity: 1,
+      }).bindTooltip(escapeHtml(markerTooltip), {
         permanent: !compact,
-        direction: gpsDirection,
-        offset: [0, gpsDirection === 'bottom' ? 8 : -8],
+        direction: markerDirection,
+        offset: [0, markerDirection === 'bottom' ? 8 : -8],
         className: tooltipClassName,
-      })
-      .addTo(overlayGroup);
+      });
+
+      if (onSelectDeviceRef.current) {
+        marker.on('click', (ev) => {
+          L.DomEvent.stopPropagation(ev);
+          hapticTap();
+          onSelectDeviceRef.current?.(dev.id);
+        });
+      }
+
+      marker.addTo(overlayGroup);
+    });
   }, [
     layerMode,
     forceDark,
+    deviceId,
     userLocation,
     gpsAccuracyM,
     deviceStatus,
+    devices,
     activeAlert,
     previewRegion,
     nearest,
@@ -403,6 +483,9 @@ export function SatelliteEvacuationMap({
     if (!map) return;
     if (activeAlert) {
       const pts: [number, number][] = [[userLocation.lat, userLocation.lon]];
+      if (devices) {
+        devices.forEach((d) => pts.push([d.location.lat, d.location.lon]));
+      }
       activeAlert.shelters.forEach((s) => pts.push([s.lat, s.lon]));
       if (pts.length > 1) {
         map.fitBounds(L.latLngBounds(pts), { padding: [36, 36], maxZoom: 16, animate: false });
@@ -450,6 +533,7 @@ export function SatelliteEvacuationMap({
           shelters={activeAlert?.shelters ?? []}
           region={activeAlert?.region ?? previewRegion}
           gpsAccuracyM={gpsAccuracyM}
+          devices={devices}
           compact={compact}
           forceDark={forceDark}
         />

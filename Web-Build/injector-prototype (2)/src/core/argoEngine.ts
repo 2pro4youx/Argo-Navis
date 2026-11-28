@@ -280,11 +280,12 @@ export function processPollResponse(
   response: PollResponse,
   location: GeoPoint,
   batteryPct: number,
+  deviceId: string = DEVICE_ID,
 ): PollTransitionResult {
   const emitted: Omit<DeviceEvent, 'id' | 'timestamp'>[] = [];
   const push = (event: DeviceEvent['event'], detail: string) => {
     emitted.push({
-      device: DEVICE_ID,
+      device: deviceId,
       event,
       detail,
       lat: Number(location.lat.toFixed(6)),

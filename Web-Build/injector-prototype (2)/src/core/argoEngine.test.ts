@@ -177,6 +177,17 @@ test('processPollResponse stops on SIGNATURE_FAIL, OUT_OF_REGION, and invalid GP
   );
   assert.equal(nullIsland.action, 'NONE');
   assert.equal(nullIsland.emittedEvents[2].detail, 'gps_fix=unavailable');
+
+  // Custom deviceId attribution for multi-device simulation
+  const customDev = processPollResponse(
+    initial,
+    { status: 'ACTIVE', payload: rawPayload, sig: validSig },
+    eq.defaultUserLocation,
+    75,
+    'emu2',
+  );
+  assert.equal(customDev.action, 'LAUNCH_ALERT');
+  assert.ok(customDev.emittedEvents.every((e) => e.device === 'emu2'));
 });
 
 test('isValidGpsFix validates coordinate bounds and rejects Null Island', () => {

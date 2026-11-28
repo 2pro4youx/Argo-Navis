@@ -12,7 +12,11 @@ import {
   MapPin,
   MapPinOff,
   Navigation,
+  Plus,
   ShieldX,
+  Smartphone,
+  Trash2,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -44,6 +48,7 @@ import { EventLogPanel } from './components/EventLogPanel';
 import {
   SatelliteEvacuationMap,
   type DeviceStatus,
+  type MapDeviceMarker,
 } from './components/SatelliteEvacuationMap';
 import { SourceExplorer } from './components/SourceExplorer';
 import { SetupGuide } from './components/SetupGuide';
@@ -157,6 +162,73 @@ const ARCHITECTURE_MODULES = [
   },
 ] as const;
 
+interface SimulatedDevice {
+  id: string;
+  label: string;
+  location: GeoPoint;
+  gpsSource: 'live' | 'manual' | 'preset';
+  gpsAccuracyM: number | null;
+  batteryPct: number;
+  serviceState: ServiceState;
+  screen: EmulatorScreen;
+  sirenMode: SirenMode;
+  remainingSeconds: number;
+  hasCheckedInOnce: boolean;
+  escalated: boolean;
+}
+
+function createSimulatedDevice(
+  id: string,
+  label: string,
+  location: GeoPoint,
+  batteryPct: number,
+  gpsSource: 'live' | 'manual' | 'preset' = 'preset',
+  checkinIntervalS = 30,
+): SimulatedDevice {
+  return {
+    id,
+    label,
+    location,
+    gpsSource,
+    gpsAccuracyM: null,
+    batteryPct,
+    serviceState: {
+      seenPayloads: [],
+      activeAlert: null,
+      reservePowerActive: false,
+    },
+    screen: 'standby',
+    sirenMode: 'off',
+    remainingSeconds: checkinIntervalS,
+    hasCheckedInOnce: false,
+    escalated: false,
+  };
+}
+
+function getSimulatedDeviceStatus(dev: SimulatedDevice): DeviceStatus {
+  if (!dev.serviceState.activeAlert || dev.screen === 'standby') return 'IDLE';
+  if (dev.escalated) return 'ESCALATED';
+  if (dev.screen === 'screen1') return 'ALERTED';
+  if (dev.hasCheckedInOnce) return 'CHECKED_IN';
+  return 'EVACUATING';
+}
+
+function offsetGeoPointKm(center: GeoPoint, northKm: number, eastKm: number): GeoPoint {
+  const cosLat = Math.max(0.1, Math.cos((center.lat * Math.PI) / 180));
+  return {
+    lat: Number((center.lat + northKm / 110.57).toFixed(5)),
+    lon: Number((center.lon + eastKm / (111.32 * cosLat)).toFixed(5)),
+  };
+}
+
+const FLEET_OFFSETS: Array<{ label: string; northKm: number; eastKm: number; battery: number }> = [
+  { label: 'North Sector', northKm: 1.4, eastKm: 0.9, battery: 82 },
+  { label: 'SW Reserve 4%', northKm: -1.6, eastKm: -1.2, battery: 4 },
+  { label: 'East Ward', northKm: 0.6, eastKm: 2.1, battery: 54 },
+  { label: 'South Transit', northKm: -2.2, eastKm: 1.1, battery: 31 },
+  { label: 'NW Outpost', northKm: 1.9, eastKm: -1.8, battery: 90 },
+];
+
 function formatNow(): string {
   const now = new Date();
   return now.toTimeString().slice(0, 8);
@@ -169,6 +241,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('simulator');
   const [mobileSimPane, setMobileSimPane] = useState<MobileSimPane>('all');
+  const [controlTab, setControlTab] = useState<'dispatch' | 'sensors'>('dispatch');
   const [sourceFileId, setSourceFileId] = useState<string>(ANDROID_PROJECT_FILES[0].id);
   const [alertCenter, setAlertCenter] = useState<AlertCenterMode>(SCENARIO_PRESETS[0].id);
   const [disasterType, setDisasterType] = useState<string>(SCENARIO_PRESETS[0].payload.type);
@@ -178,35 +251,45 @@ export default function App() {
   const [useLiveOsmLookup, setUseLiveOsmLookup] = useState<boolean>(true);
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
 
-  // Device telemetry & GPS state
-  const [userLocation, setUserLocation] = useState<GeoPoint>(
-    SCENARIO_PRESETS[0].defaultUserLocation,
-  );
-  const [gpsSource, setGpsSource] = useState<'live' | 'manual' | 'preset'>('preset');
-  const [gpsAccuracyM, setGpsAccuracyM] = useState<number | null>(null);
+  // Multi-device fleet state (defaults to single primary device emu1)
+  const [devices, setDevices] = useState<SimulatedDevice[]>(() => [
+    createSimulatedDevice(DEVICE_ID, 'Primary', SCENARIO_PRESETS[0].defaultUserLocation, 68),
+  ]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(DEVICE_ID);
+  const devicesRef = useRef<SimulatedDevice[]>(devices);
+  devicesRef.current = devices;
+  const nextDeviceNumRef = useRef<number>(2);
+
   const [gpsWatchActive, setGpsWatchActive] = useState<boolean>(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const geoWatchIdRef = useRef<number | null>(null);
 
-  const [batteryPct, setBatteryPct] = useState<number>(68);
   const [checkinIntervalS, setCheckinIntervalS] = useState<number>(30);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [flashingEnabled, setFlashingEnabled] = useState<boolean>(true);
 
-  // AlertService & AlertActivity runtime state
-  const [serviceState, setServiceState] = useState<ServiceState>({
-    seenPayloads: [],
-    activeAlert: null,
-    reservePowerActive: false,
-  });
-  const [screen, setScreen] = useState<EmulatorScreen>('standby');
-  const [sirenMode, setSirenMode] = useState<SirenMode>('off');
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(30);
-  const [hasCheckedInOnce, setHasCheckedInOnce] = useState<boolean>(false);
-  const [escalated, setEscalated] = useState<boolean>(false);
   const [events, setEvents] = useState<DeviceEvent[]>([]);
   const [alertNonce, setAlertNonce] = useState<number>(1);
   const eventCounterRef = useRef<number>(1);
+
+  const selectedDevice = useMemo(
+    () => devices.find((d) => d.id === selectedDeviceId) ?? devices[0],
+    [devices, selectedDeviceId],
+  );
+  const userLocation = selectedDevice.location;
+  const gpsSource = selectedDevice.gpsSource;
+  const gpsAccuracyM = selectedDevice.gpsAccuracyM;
+  const batteryPct = selectedDevice.batteryPct;
+  const serviceState = selectedDevice.serviceState;
+  const screen = selectedDevice.screen;
+  const sirenMode = selectedDevice.sirenMode;
+  const remainingSeconds = selectedDevice.remainingSeconds;
+  const hasCheckedInOnce = selectedDevice.hasCheckedInOnce;
+  const escalated = selectedDevice.escalated;
+  const anyActiveAlert = useMemo(
+    () => devices.some((d) => d.serviceState.activeAlert !== null),
+    [devices],
+  );
 
   const selectedScenario = useMemo(
     () => SCENARIO_PRESETS.find((s) => s.id === alertCenter) ?? null,
@@ -239,13 +322,28 @@ export default function App() {
     };
   }, [selectedScenario, alertRadiusKm, targetRegionCenter]);
 
-  const deviceStatus: DeviceStatus = useMemo(() => {
-    if (!serviceState.activeAlert || screen === 'standby') return 'IDLE';
-    if (escalated) return 'ESCALATED';
-    if (screen === 'screen1') return 'ALERTED';
-    if (hasCheckedInOnce) return 'CHECKED_IN';
-    return 'EVACUATING';
-  }, [serviceState.activeAlert, screen, escalated, hasCheckedInOnce]);
+  const deviceStatus: DeviceStatus = useMemo(
+    () => getSimulatedDeviceStatus(selectedDevice),
+    [selectedDevice],
+  );
+
+  const mapDevices: MapDeviceMarker[] = useMemo(
+    () =>
+      devices.map((d) => ({
+        id: d.id,
+        location: d.location,
+        status: getSimulatedDeviceStatus(d),
+        selected: d.id === selectedDevice.id,
+      })),
+    [devices, selectedDevice.id],
+  );
+
+  const updateDeviceById = useCallback(
+    (targetId: string, updater: (dev: SimulatedDevice) => SimulatedDevice) => {
+      setDevices((prev) => prev.map((d) => (d.id === targetId ? updater(d) : d)));
+    },
+    [],
+  );
 
   const appendEvents = useCallback((items: Omit<DeviceEvent, 'id' | 'timestamp'>[]) => {
     if (items.length === 0) return;
@@ -259,10 +357,10 @@ export default function App() {
   }, []);
 
   const postSingleEvent = useCallback(
-    (event: DeviceEvent['event'], detail: string, loc: GeoPoint) => {
+    (event: DeviceEvent['event'], detail: string, loc: GeoPoint, deviceId: string = selectedDevice.id) => {
       appendEvents([
         {
-          device: DEVICE_ID,
+          device: deviceId,
           event,
           detail,
           lat: Number(loc.lat.toFixed(6)),
@@ -270,7 +368,7 @@ export default function App() {
         },
       ]);
     },
-    [appendEvents],
+    [appendEvents, selectedDevice.id],
   );
 
   // Sync Web Audio siren engine
@@ -311,6 +409,7 @@ export default function App() {
 
     setGpsError(null);
     setGpsWatchActive(true);
+    const targetId = selectedDevice.id;
     const id = navigator.geolocation.watchPosition(
       (pos) => {
         const nextLoc: GeoPoint = {
@@ -318,9 +417,12 @@ export default function App() {
           lon: Number(pos.coords.longitude.toFixed(6)),
         };
         if (isValidGpsFix(nextLoc)) {
-          setUserLocation(nextLoc);
-          setGpsSource('live');
-          setGpsAccuracyM(pos.coords.accuracy ?? null);
+          updateDeviceById(targetId, (dev) => ({
+            ...dev,
+            location: nextLoc,
+            gpsSource: 'live',
+            gpsAccuracyM: pos.coords.accuracy ?? null,
+          }));
           setGpsError(null);
         }
       },
@@ -339,18 +441,22 @@ export default function App() {
 
   // Stop live GPS watch when user manually overrides coordinates
   const setManualGpsLocation = useCallback(
-    (loc: GeoPoint, source: 'manual' | 'preset' = 'manual') => {
+    (loc: GeoPoint, source: 'manual' | 'preset' = 'manual', targetDeviceId?: string) => {
       if (gpsWatchActive && geoWatchIdRef.current !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(geoWatchIdRef.current);
         geoWatchIdRef.current = null;
         setGpsWatchActive(false);
       }
-      setUserLocation(loc);
-      setGpsSource(source);
-      setGpsAccuracyM(null);
+      const idToUpdate = targetDeviceId ?? selectedDevice.id;
+      updateDeviceById(idToUpdate, (dev) => ({
+        ...dev,
+        location: loc,
+        gpsSource: source,
+        gpsAccuracyM: null,
+      }));
       setGpsError(null);
     },
-    [gpsWatchActive],
+    [gpsWatchActive, selectedDevice.id, updateDeviceById],
   );
 
   // Build payload synchronously or asynchronously with OSM + OSRM
@@ -437,37 +543,79 @@ export default function App() {
     [buildBasePayload, useLiveOsmLookup],
   );
 
-  // Dispatch a simulated GET /api/device/poll response through AlertService's 6-step pipeline
+  // Dispatch a simulated GET /api/device/poll response across all active simulated devices (or a target device)
   const runPollPipeline = useCallback(
-    (response: PollResponse, locOverride?: GeoPoint, batteryOverride?: number) => {
-      const loc = locOverride ?? userLocation;
-      const bat = batteryOverride ?? batteryPct;
-      const result = processPollResponse(serviceState, response, loc, bat);
-      setServiceState(result.nextState);
-      appendEvents(result.emittedEvents);
+    (
+      response: PollResponse,
+      options?: { targetDeviceId?: string; locOverride?: GeoPoint; batteryOverride?: number },
+    ) => {
+      const currentDevices = devicesRef.current;
+      const allEmitted: Omit<DeviceEvent, 'id' | 'timestamp'>[] = [];
+      let anyLaunched = false;
+      let anyCleared = false;
+      let anyRejected = false;
 
-      if (result.action === 'LAUNCH_ALERT' && result.nextState.activeAlert) {
+      const nextDevices = currentDevices.map((dev) => {
+        if (options?.targetDeviceId && dev.id !== options.targetDeviceId) {
+          return dev;
+        }
+        const loc = options?.locOverride ?? dev.location;
+        const bat = options?.batteryOverride ?? dev.batteryPct;
+        const result = processPollResponse(dev.serviceState, response, loc, bat, dev.id);
+        allEmitted.push(...result.emittedEvents);
+
+        if (result.action === 'LAUNCH_ALERT' && result.nextState.activeAlert) {
+          anyLaunched = true;
+          return {
+            ...dev,
+            location: loc,
+            batteryPct: bat,
+            serviceState: result.nextState,
+            screen: 'screen1' as EmulatorScreen,
+            sirenMode: 'full' as SirenMode,
+            remainingSeconds: result.nextState.activeAlert.checkin_interval_s,
+            hasCheckedInOnce: false,
+            escalated: false,
+          };
+        }
+        if (result.action === 'CLEAR_ALERT') {
+          anyCleared = true;
+          return {
+            ...dev,
+            serviceState: result.nextState,
+            screen: 'standby' as EmulatorScreen,
+            sirenMode: 'off' as SirenMode,
+            hasCheckedInOnce: false,
+            escalated: false,
+          };
+        }
+        if (
+          result.emittedEvents.some(
+            (ev) => ev.event === 'SIGNATURE_FAIL' || ev.event === 'OUT_OF_REGION',
+          )
+        ) {
+          anyRejected = true;
+        }
+        return {
+          ...dev,
+          location: loc,
+          batteryPct: bat,
+          serviceState: result.nextState,
+        };
+      });
+
+      setDevices(nextDevices);
+      appendEvents(allEmitted);
+
+      if (anyLaunched) {
         hapticAlert();
-        setScreen('screen1');
-        setSirenMode('full');
-        setRemainingSeconds(result.nextState.activeAlert.checkin_interval_s);
-        setHasCheckedInOnce(false);
-        setEscalated(false);
-      } else if (result.action === 'CLEAR_ALERT') {
+      } else if (anyCleared) {
         hapticConfirm();
-        setScreen('standby');
-        setSirenMode('off');
-        setHasCheckedInOnce(false);
-        setEscalated(false);
-      } else if (
-        result.emittedEvents.some(
-          (ev) => ev.event === 'SIGNATURE_FAIL' || ev.event === 'OUT_OF_REGION',
-        )
-      ) {
+      } else if (anyRejected) {
         hapticReject();
       }
     },
-    [serviceState, userLocation, batteryPct, appendEvents],
+    [appendEvents],
   );
 
   // ?autostart=1 support for immediate active alert preview
@@ -486,26 +634,32 @@ export default function App() {
     }
   }, [buildBasePayload, runPollPipeline]);
 
-  // Dynamically refresh OSRM walking route from user's updated GPS when an alert is active
+  // Dynamically refresh OSRM walking route from selected device's updated GPS when an alert is active
   const lastRoutedGpsRef = useRef<string>('');
   useEffect(() => {
     const alert = serviceState.activeAlert;
     if (!alert || !useLiveOsmLookup || !isValidGpsFix(userLocation)) return;
-    const key = `${alert.alert_id}:${userLocation.lat.toFixed(4)},${userLocation.lon.toFixed(4)}`;
+    const key = `${selectedDevice.id}:${alert.alert_id}:${userLocation.lat.toFixed(4)},${userLocation.lon.toFixed(4)}`;
     if (lastRoutedGpsRef.current === key) return;
 
+    const targetId = selectedDevice.id;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       lastRoutedGpsRef.current = key;
       const updatedShelters = await attachWalkingRoutes(userLocation, alert.shelters, 3);
       if (cancelled) return;
-      setServiceState((prev) => {
-        if (!prev.activeAlert || prev.activeAlert.alert_id !== alert.alert_id) return prev;
+      updateDeviceById(targetId, (dev) => {
+        if (!dev.serviceState.activeAlert || dev.serviceState.activeAlert.alert_id !== alert.alert_id) {
+          return dev;
+        }
         return {
-          ...prev,
-          activeAlert: {
-            ...prev.activeAlert,
-            shelters: updatedShelters,
+          ...dev,
+          serviceState: {
+            ...dev.serviceState,
+            activeAlert: {
+              ...dev.serviceState.activeAlert,
+              shelters: updatedShelters,
+            },
           },
         };
       });
@@ -515,42 +669,64 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [serviceState.activeAlert, userLocation, useLiveOsmLookup]);
+  }, [selectedDevice.id, serviceState.activeAlert, userLocation, useLiveOsmLookup, updateDeviceById]);
 
-  // Screen 2 countdown timer (matches AlertActivity.kt behavior)
+  // Independent per-device Screen 2 countdown timers (matches AlertActivity.kt behavior)
+  const hasRunningCheckinTimer = useMemo(
+    () => devices.some((d) => d.screen === 'screen2' && !d.escalated && d.serviceState.activeAlert),
+    [devices],
+  );
   useEffect(() => {
-    if (screen !== 'screen2' || escalated || !serviceState.activeAlert) return;
+    if (!hasRunningCheckinTimer) return;
 
-    if (remainingSeconds <= 0) {
-      hapticAlert();
-      setEscalated(true);
-      setSirenMode('quiet');
-      postSingleEvent(
-        'ESCALATED',
-        `missed_checkin lat=${userLocation.lat.toFixed(6)} lon=${userLocation.lon.toFixed(6)}`,
-        userLocation,
-      );
-      return;
-    }
+    const interval = window.setInterval(() => {
+      const current = devicesRef.current;
+      const escalatedEvents: Omit<DeviceEvent, 'id' | 'timestamp'>[] = [];
+      let anyNewEscalation = false;
 
-    if (hasCheckedInOnce && remainingSeconds < 10 && sirenMode === 'paused') {
-      setSirenMode('quiet');
-    }
+      const next = current.map((dev) => {
+        if (dev.screen !== 'screen2' || dev.escalated || !dev.serviceState.activeAlert) {
+          return dev;
+        }
+        if (dev.remainingSeconds <= 1) {
+          anyNewEscalation = true;
+          escalatedEvents.push({
+            device: dev.id,
+            event: 'ESCALATED',
+            detail: `missed_checkin lat=${dev.location.lat.toFixed(6)} lon=${dev.location.lon.toFixed(6)}`,
+            lat: Number(dev.location.lat.toFixed(6)),
+            lon: Number(dev.location.lon.toFixed(6)),
+          });
+          return {
+            ...dev,
+            remainingSeconds: 0,
+            escalated: true,
+            sirenMode: 'quiet' as SirenMode,
+          };
+        }
 
-    const timer = window.setTimeout(() => {
-      setRemainingSeconds((prev) => Math.max(0, prev - 1));
+        const nextRem = dev.remainingSeconds - 1;
+        const nextSiren: SirenMode =
+          dev.hasCheckedInOnce && nextRem < 10 && dev.sirenMode === 'paused' ? 'quiet' : dev.sirenMode;
+
+        return {
+          ...dev,
+          remainingSeconds: nextRem,
+          sirenMode: nextSiren,
+        };
+      });
+
+      setDevices(next);
+      if (escalatedEvents.length > 0) {
+        appendEvents(escalatedEvents);
+      }
+      if (anyNewEscalation) {
+        hapticAlert();
+      }
     }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [
-    screen,
-    escalated,
-    remainingSeconds,
-    hasCheckedInOnce,
-    sirenMode,
-    serviceState.activeAlert,
-    userLocation,
-    postSingleEvent,
-  ]);
+
+    return () => window.clearInterval(interval);
+  }, [hasRunningCheckinTimer, appendEvents]);
 
   const handleAlertCenterChange = (nextMode: AlertCenterMode) => {
     setAlertCenter(nextMode);
@@ -562,13 +738,117 @@ export default function App() {
     if (preset) {
       setDisasterType(preset.payload.type);
       setAlertRadiusKm(preset.payload.region.radius_km);
-      setManualGpsLocation(preset.defaultUserLocation, 'preset');
+      setDevices((prev) =>
+        prev.map((dev, idx) => {
+          if (idx === 0) {
+            return { ...dev, location: preset.defaultUserLocation, gpsSource: 'preset', gpsAccuracyM: null };
+          }
+          const offset = FLEET_OFFSETS[(idx - 1) % FLEET_OFFSETS.length];
+          const isOutside = dev.label.includes('Outside');
+          return {
+            ...dev,
+            location: isOutside
+              ? preset.outsideUserLocation
+              : offsetGeoPointKm(preset.payload.region.center, offset.northKm, offset.eastKm),
+            gpsSource: 'preset',
+            gpsAccuracyM: null,
+          };
+        }),
+      );
       return;
     }
     const city = PYTHON_CITIES.find((c) => c.id === nextMode);
     if (city) {
       setAlertRadiusKm(15);
-      setManualGpsLocation({ lat: city.lat, lon: city.lon }, 'preset');
+      const centerPt = { lat: city.lat, lon: city.lon };
+      const outPt = {
+        lat: Number((city.lat + 23 / 110.57).toFixed(5)),
+        lon: Number((city.lon + 23 / 110.57).toFixed(5)),
+      };
+      setDevices((prev) =>
+        prev.map((dev, idx) => {
+          if (idx === 0) {
+            return { ...dev, location: centerPt, gpsSource: 'preset', gpsAccuracyM: null };
+          }
+          const offset = FLEET_OFFSETS[(idx - 1) % FLEET_OFFSETS.length];
+          const isOutside = dev.label.includes('Outside');
+          return {
+            ...dev,
+            location: isOutside ? outPt : offsetGeoPointKm(centerPt, offset.northKm, offset.eastKm),
+            gpsSource: 'preset',
+            gpsAccuracyM: null,
+          };
+        }),
+      );
+    }
+  };
+
+  const handleAddDevice = (placement: 'inside' | 'outside' = 'inside') => {
+    hapticTap();
+    const num = nextDeviceNumRef.current++;
+    const id = `emu${num}`;
+    const offset = FLEET_OFFSETS[(num - 2) % FLEET_OFFSETS.length];
+    const loc =
+      placement === 'outside'
+        ? outsideZoneLocation
+        : offsetGeoPointKm(targetRegionCenter, offset.northKm, offset.eastKm);
+    const label = placement === 'outside' ? 'Outside Zone' : offset.label;
+    const bat = placement === 'outside' ? 88 : offset.battery;
+    const newDev = createSimulatedDevice(id, label, loc, bat, 'preset', checkinIntervalS);
+    setDevices((prev) => [...prev, newDev]);
+    setSelectedDeviceId(id);
+  };
+
+  const handleSimulateFleet = () => {
+    hapticConfirm();
+    const primaryBase = devices[0] ?? createSimulatedDevice(DEVICE_ID, 'Primary', userLocation, 68);
+    const fleet: SimulatedDevice[] = [
+      { ...primaryBase, id: DEVICE_ID, label: 'Primary' },
+      createSimulatedDevice(
+        'emu2',
+        'North Sector',
+        offsetGeoPointKm(targetRegionCenter, 1.4, 0.9),
+        82,
+        'preset',
+        checkinIntervalS,
+      ),
+      createSimulatedDevice(
+        'emu3',
+        'Reserve 4%',
+        offsetGeoPointKm(targetRegionCenter, -1.6, -1.2),
+        4,
+        'preset',
+        checkinIntervalS,
+      ),
+      createSimulatedDevice(
+        'emu4',
+        'Outside Zone',
+        outsideZoneLocation,
+        91,
+        'preset',
+        checkinIntervalS,
+      ),
+    ];
+    nextDeviceNumRef.current = 5;
+    setDevices(fleet);
+    setSelectedDeviceId(DEVICE_ID);
+  };
+
+  const handleResetSingleDevice = () => {
+    hapticTap();
+    const primary = devices[0] ?? createSimulatedDevice(DEVICE_ID, 'Primary', userLocation, 68);
+    nextDeviceNumRef.current = 2;
+    setDevices([primary]);
+    setSelectedDeviceId(primary.id);
+  };
+
+  const handleRemoveDevice = (targetId: string) => {
+    if (devices.length <= 1) return;
+    hapticTap();
+    const remaining = devices.filter((d) => d.id !== targetId);
+    setDevices(remaining);
+    if (selectedDeviceId === targetId && remaining.length > 0) {
+      setSelectedDeviceId(remaining[0].id);
     }
   };
 
@@ -600,12 +880,16 @@ export default function App() {
     const raw = JSON.stringify(payload);
     const sig = hmacSha256Hex(raw);
     const outLoc = outsideZoneLocation;
-    setManualGpsLocation(outLoc, 'manual');
-    runPollPipeline({ status: 'ACTIVE', payload: raw, sig }, outLoc);
+    setManualGpsLocation(outLoc, 'manual', selectedDevice.id);
+    runPollPipeline(
+      { status: 'ACTIVE', payload: raw, sig },
+      { targetDeviceId: selectedDevice.id, locOverride: outLoc },
+    );
   };
 
   const handleSendAllClear = () => {
-    const targetId = serviceState.activeAlert?.alert_id;
+    const activeDev = devices.find((d) => d.serviceState.activeAlert !== null);
+    const targetId = activeDev?.serviceState.activeAlert?.alert_id;
     if (!targetId) return;
     const clearSig = hmacSha256Hex(`${targetId}|CLEARED`);
     runPollPipeline({
@@ -618,41 +902,50 @@ export default function App() {
   const handleSlideConfirm = () => {
     const alert = serviceState.activeAlert;
     if (!alert) return;
-    const nearest = findNearestShelter(userLocation.lat, userLocation.lon, alert.shelters);
+    const targetId = selectedDevice.id;
+    const loc = selectedDevice.location;
+    const nearest = findNearestShelter(loc.lat, loc.lon, alert.shelters);
     const batch: Omit<DeviceEvent, 'id' | 'timestamp'>[] = [
       {
-        device: DEVICE_ID,
+        device: targetId,
         event: 'SLIDER_CONFIRMED',
         detail: `interval_s=${alert.checkin_interval_s}`,
-        lat: Number(userLocation.lat.toFixed(6)),
-        lon: Number(userLocation.lon.toFixed(6)),
+        lat: Number(loc.lat.toFixed(6)),
+        lon: Number(loc.lon.toFixed(6)),
       },
     ];
     if (nearest) {
       batch.push({
-        device: DEVICE_ID,
+        device: targetId,
         event: 'NEAREST_SHELTER',
         detail: `shelter=${nearest.shelter.name} distance_km=${nearest.distanceKm.toFixed(2)}`,
-        lat: Number(userLocation.lat.toFixed(6)),
-        lon: Number(userLocation.lon.toFixed(6)),
+        lat: Number(loc.lat.toFixed(6)),
+        lon: Number(loc.lon.toFixed(6)),
       });
     }
     appendEvents(batch);
-    setScreen('screen2');
-    setSirenMode('quiet');
-    setRemainingSeconds(alert.checkin_interval_s);
-    setHasCheckedInOnce(false);
-    setEscalated(false);
+    updateDeviceById(targetId, (dev) => ({
+      ...dev,
+      screen: 'screen2',
+      sirenMode: 'quiet',
+      remainingSeconds: alert.checkin_interval_s,
+      hasCheckedInOnce: false,
+      escalated: false,
+    }));
   };
 
   const handleCheckIn = () => {
     const alert = serviceState.activeAlert;
     if (!alert) return;
-    postSingleEvent('CHECKIN', `interval_s=${alert.checkin_interval_s}`, userLocation);
-    setHasCheckedInOnce(true);
-    setEscalated(false);
-    setRemainingSeconds(alert.checkin_interval_s);
-    setSirenMode('paused');
+    const targetId = selectedDevice.id;
+    postSingleEvent('CHECKIN', `interval_s=${alert.checkin_interval_s}`, selectedDevice.location, targetId);
+    updateDeviceById(targetId, (dev) => ({
+      ...dev,
+      hasCheckedInOnce: true,
+      escalated: false,
+      remainingSeconds: alert.checkin_interval_s,
+      sirenMode: 'paused',
+    }));
   };
 
   const handleDownloadProject = () => {
@@ -1000,9 +1293,9 @@ export default function App() {
 
       {/* Section 3: Interactive Live Demo Workbench */}
       <main id="demo" className="border-b border-slate-200 dark:border-[#161C27]">
-        <div className="mx-auto max-w-[1440px] px-3.5 py-7 sm:px-4 sm:py-10 md:px-8 md:py-12">
+        <div className="mx-auto max-w-[1440px] px-3.5 py-5 sm:px-4 sm:py-6 md:px-6 md:py-7">
           {/* Workbench Header & Mode Switcher */}
-          <div className="mb-4 sm:mb-6 flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 border-b border-slate-200 pb-3 sm:pb-4 dark:border-[#1B2230]">
+          <div className="mb-3 sm:mb-4 flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-slate-200 pb-2.5 sm:pb-3 dark:border-[#1B2230]">
             <div>
               <h2
                 className="font-bold tracking-tight text-slate-900 dark:text-[#E2E8F0]"
@@ -1104,13 +1397,54 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[330px_348px_minmax(420px,1fr)]">
+              <div className="grid grid-cols-1 items-start gap-3.5 sm:gap-4 lg:grid-cols-[310px_320px_minmax(380px,1fr)] xl:grid-cols-[324px_336px_minmax(420px,1fr)]">
                 {/* Left Column: Dispatch Server & Device Sensor Controls */}
                 <section
                   className={`${
                     mobileSimPane === 'all' || mobileSimPane === 'controls' ? 'block' : 'hidden lg:block'
-                  } space-y-3 sm:space-y-4 rounded-xl border border-slate-200 bg-white p-3 sm:p-4 dark:border-[#1B2230] dark:bg-[#0C1017]`}
+                  } space-y-3 rounded-xl border border-slate-200 bg-white p-3 sm:p-3.5 dark:border-[#1B2230] dark:bg-[#0C1017]`}
                 >
+                <div
+                  role="tablist"
+                  aria-label="Simulator control panels"
+                  className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-[#1E2636] dark:bg-[#07090D]"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={controlTab === 'dispatch'}
+                    onClick={() => {
+                      hapticTap();
+                      setControlTab('dispatch');
+                    }}
+                    className={`rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+                      controlTab === 'dispatch'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-[#182030] dark:text-[#E2E8F0]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-[#D4DCE6]'
+                    }`}
+                  >
+                    Dispatch &amp; Fleet
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={controlTab === 'sensors'}
+                    onClick={() => {
+                      hapticTap();
+                      setControlTab('sensors');
+                    }}
+                    className={`rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+                      controlTab === 'sensors'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-[#182030] dark:text-[#E2E8F0]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-[#D4DCE6]'
+                    }`}
+                  >
+                    GPS &amp; Audio
+                  </button>
+                </div>
+
+                {controlTab === 'dispatch' && (
+                <>
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E2E8F0]">
                     Dispatch Control
@@ -1247,7 +1581,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleSendAllClear}
-                      disabled={!serviceState.activeAlert}
+                      disabled={!anyActiveAlert}
                       className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-emerald-800/60 dark:bg-emerald-950/35 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
                     >
                       <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
@@ -1258,11 +1592,102 @@ export default function App() {
 
                 <hr className="border-slate-200 dark:border-[#1B2230]" />
 
+                {/* Multi-Device Fleet Simulation Controls */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-[#E2E8F0]">
+                      <Users className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                      <span>Simulated Devices</span>
+                    </h3>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700 tabular-nums dark:bg-[#131924] dark:text-slate-300">
+                      {devices.length} {devices.length === 1 ? 'device' : 'devices'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleSimulateFleet}
+                      data-testid="simulate-fleet-btn"
+                      className="inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-semibold text-sky-900 transition-colors hover:bg-sky-100 dark:border-sky-800/60 dark:bg-sky-950/35 dark:text-sky-300 dark:hover:bg-sky-950/60"
+                    >
+                      <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Simulate Fleet (4)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleAddDevice('inside')}
+                      data-testid="add-device-btn"
+                      className="inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-[#222B3B] dark:bg-[#07090D] dark:text-slate-300 dark:hover:border-slate-600 dark:hover:bg-[#131924]"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Add Device</span>
+                    </button>
+                  </div>
+
+                  {devices.length > 1 && (
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleAddDevice('outside')}
+                        className="flex-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 dark:border-[#222B3B] dark:bg-[#07090D] dark:text-slate-300 dark:hover:border-slate-600"
+                      >
+                        + Add Outside Zone
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResetSingleDevice}
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-[#222B3B] dark:bg-[#07090D] dark:text-slate-400 dark:hover:border-slate-600 dark:hover:text-slate-200"
+                      >
+                        Single Device
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {devices.map((dev) => {
+                      const status = getSimulatedDeviceStatus(dev);
+                      const isSel = dev.id === selectedDevice.id;
+                      return (
+                        <button
+                          key={dev.id}
+                          type="button"
+                          onClick={() => {
+                            hapticTap();
+                            setSelectedDeviceId(dev.id);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                            isSel
+                              ? 'border-red-500 bg-red-50 text-red-900 dark:border-red-500/80 dark:bg-red-950/35 dark:text-red-200'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-[#222B3B] dark:bg-[#07090D] dark:text-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <Smartphone className="h-3 w-3 opacity-70" aria-hidden="true" />
+                          <span>{dev.id}</span>
+                          <span className={`rounded px-1 py-0.2 text-[9px] font-bold ${STATUS_BADGE_STYLE[status]}`}>
+                            {status}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                </>
+                )}
+
+                {controlTab === 'sensors' && (
+                <>
                 {/* GPS & Battery Telemetry Controls */}
                 <div className="space-y-3.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E2E8F0]">
                       Device GPS &amp; Sensors
+                      {devices.length > 1 && (
+                        <span className="ml-1.5 font-mono text-xs font-medium text-sky-600 dark:text-sky-400">
+                          · {selectedDevice.id}
+                        </span>
+                      )}
                     </h3>
                     <span
                       className={`font-mono text-xs font-semibold tabular-nums ${
@@ -1400,7 +1825,10 @@ export default function App() {
                       min={1}
                       max={100}
                       value={batteryPct}
-                      onChange={(e) => setBatteryPct(Number(e.target.value))}
+                      onChange={(e) => {
+                        const pct = Number(e.target.value);
+                        updateDeviceById(selectedDevice.id, (dev) => ({ ...dev, batteryPct: pct }));
+                      }}
                       className="mt-2 h-6 w-full cursor-pointer touch-none accent-red-600"
                     />
                   <div className="mt-1.5 flex items-center justify-between gap-2">
@@ -1408,7 +1836,7 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           hapticTap();
-                          setBatteryPct(4);
+                          updateDeviceById(selectedDevice.id, (dev) => ({ ...dev, batteryPct: 4 }));
                         }}
                         className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:border-amber-400 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-300 dark:hover:border-amber-500/60"
                       >
@@ -1418,7 +1846,7 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           hapticTap();
-                          setBatteryPct(75);
+                          updateDeviceById(selectedDevice.id, (dev) => ({ ...dev, batteryPct: 75 }));
                         }}
                         className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 dark:border-[#222B3B] dark:bg-[#07090D] dark:text-slate-300 dark:hover:border-slate-600"
                       >
@@ -1513,6 +1941,8 @@ export default function App() {
                     />
                   </label>
                 </div>
+                </>
+                )}
               </section>
 
               {/* Center Column: Interactive Android Emulator */}
@@ -1521,7 +1951,46 @@ export default function App() {
                   mobileSimPane === 'all' || mobileSimPane === 'phone' ? 'flex' : 'hidden lg:flex'
                 } flex-col items-center justify-start py-1`}
               >
+                {devices.length > 1 && (
+                  <div className="mb-2.5 flex max-w-[332px] flex-wrap items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white p-1 dark:border-[#1B2230] dark:bg-[#0C1017]">
+                    {devices.map((dev) => {
+                      const active = dev.id === selectedDevice.id;
+                      const status = getSimulatedDeviceStatus(dev);
+                      return (
+                        <button
+                          key={dev.id}
+                          type="button"
+                          onClick={() => {
+                            hapticTap();
+                            setSelectedDeviceId(dev.id);
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'bg-slate-900 text-white dark:bg-[#182030] dark:text-[#E2E8F0]'
+                              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#131924] dark:hover:text-slate-200'
+                          }`}
+                        >
+                          <span>{dev.id}</span>
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              status === 'ESCALATED'
+                                ? 'bg-red-500'
+                                : status === 'CHECKED_IN'
+                                  ? 'bg-emerald-500'
+                                  : status === 'EVACUATING'
+                                    ? 'bg-sky-500'
+                                    : status === 'ALERTED'
+                                      ? 'bg-amber-500'
+                                      : 'bg-slate-400'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <AndroidEmulator
+                  deviceId={selectedDevice.id}
                   screen={screen}
                   activeAlert={serviceState.activeAlert}
                   userLocation={userLocation}
@@ -1543,10 +2012,10 @@ export default function App() {
               <div
                 className={`${
                   mobileSimPane === 'all' || mobileSimPane === 'map' ? 'flex' : 'hidden lg:flex'
-                } flex-col gap-3 sm:gap-4`}
+                } flex-col gap-2.5 sm:gap-3`}
               >
                 <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-[#1B2230] dark:bg-[#0C1017]">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 border-b border-slate-200 px-3 py-2.5 sm:px-4 sm:py-3 dark:border-[#1B2230]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 border-b border-slate-200 px-3 py-2 sm:px-3.5 sm:py-2.5 dark:border-[#1B2230]">
                     <div className="flex items-center gap-2">
                       <MapPin
                         className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
@@ -1565,12 +2034,15 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="h-[245px] sm:h-[360px] w-full">
+                  <div className="h-[240px] sm:h-[285px] xl:h-[310px] w-full">
                     <SatelliteEvacuationMap
+                      deviceId={selectedDevice.id}
                       userLocation={userLocation}
                       gpsAccuracyM={gpsAccuracyM}
                       gpsSource={gpsSource}
                       deviceStatus={deviceStatus}
+                      devices={mapDevices}
+                      onSelectDevice={(id) => setSelectedDeviceId(id)}
                       activeAlert={serviceState.activeAlert}
                       previewRegion={previewRegion}
                       allowMapClickToSetGps={true}
@@ -1581,7 +2053,7 @@ export default function App() {
                 </section>
 
                 {/* Devices Table Strip */}
-                <section className="overflow-x-auto rounded-xl border border-slate-200 bg-white px-3 py-2.5 sm:px-4 sm:py-3 dark:border-[#1B2230] dark:bg-[#0C1017]">
+                <section className="overflow-x-auto rounded-xl border border-slate-200 bg-white px-3 py-2 sm:px-3.5 sm:py-2.5 dark:border-[#1B2230] dark:bg-[#0C1017]">
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 text-[10px] sm:text-[11px] text-slate-500 dark:border-[#1B2230] dark:text-slate-400">
@@ -1591,32 +2063,76 @@ export default function App() {
                         <th className="pb-1.5 sm:pb-2 font-medium">GPS</th>
                         <th className="pb-1.5 sm:pb-2 font-medium">Location</th>
                         <th className="pb-1.5 sm:pb-2 font-medium text-right">Check-In</th>
+                        {devices.length > 1 && <th className="pb-1.5 sm:pb-2 font-medium text-right"></th>}
                       </tr>
                     </thead>
-                    <tbody>
-                      <tr className="font-mono text-[10px] sm:text-[11px] text-slate-700 tabular-nums dark:text-slate-300">
-                        <td className="pt-1.5 sm:pt-2 font-semibold text-slate-900 dark:text-[#E2E8F0]">
-                          {DEVICE_ID}
-                        </td>
-                        <td className="pt-1.5 sm:pt-2">
-                          <span
-                            data-testid="device-status-badge"
-                            className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS_BADGE_STYLE[deviceStatus]}`}
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#151C28]">
+                      {devices.map((dev) => {
+                        const status = getSimulatedDeviceStatus(dev);
+                        const isSel = dev.id === selectedDevice.id;
+                        return (
+                          <tr
+                            key={dev.id}
+                            onClick={() => {
+                              hapticTap();
+                              setSelectedDeviceId(dev.id);
+                            }}
+                            className={`cursor-pointer font-mono text-[10px] sm:text-[11px] text-slate-700 tabular-nums transition-colors dark:text-slate-300 ${
+                              isSel
+                                ? 'bg-slate-50 dark:bg-[#111722]'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-[#0F141E]'
+                            }`}
                           >
-                            {deviceStatus}
-                          </span>
-                        </td>
-                        <td className="pt-1.5 sm:pt-2">{batteryPct}%</td>
-                        <td className="pt-1.5 sm:pt-2 uppercase text-slate-600 dark:text-slate-400">
-                          {gpsSource}
-                        </td>
-                        <td className="pt-1.5 sm:pt-2">
-                          {userLocation.lat.toFixed(4)}, {userLocation.lon.toFixed(4)}
-                        </td>
-                        <td className="pt-1.5 sm:pt-2 text-right">
-                          {screen === 'screen2' && !escalated ? `${remainingSeconds}s` : '—'}
-                        </td>
-                      </tr>
+                            <td className="py-1.5 sm:py-2 font-semibold text-slate-900 dark:text-[#E2E8F0]">
+                              <span className="inline-flex items-center gap-1.5">
+                                {devices.length > 1 && (
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      isSel ? 'bg-red-500' : 'bg-transparent'
+                                    }`}
+                                  />
+                                )}
+                                <span>{dev.id}</span>
+                              </span>
+                            </td>
+                            <td className="py-1.5 sm:py-2">
+                              <span
+                                data-testid={isSel ? 'device-status-badge' : `device-status-badge-${dev.id}`}
+                                className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS_BADGE_STYLE[status]}`}
+                              >
+                                {status}
+                              </span>
+                            </td>
+                            <td className="py-1.5 sm:py-2">
+                              {dev.batteryPct}%{dev.batteryPct <= 5 ? '!' : ''}
+                            </td>
+                            <td className="py-1.5 sm:py-2 uppercase text-slate-600 dark:text-slate-400">
+                              {dev.gpsSource}
+                            </td>
+                            <td className="py-1.5 sm:py-2">
+                              {dev.location.lat.toFixed(4)}, {dev.location.lon.toFixed(4)}
+                            </td>
+                            <td className="py-1.5 sm:py-2 text-right">
+                              {dev.screen === 'screen2' && !dev.escalated ? `${dev.remainingSeconds}s` : '—'}
+                            </td>
+                            {devices.length > 1 && (
+                              <td className="py-1.5 sm:py-2 pl-2 text-right">
+                                <button
+                                  type="button"
+                                  aria-label={`Remove ${dev.id}`}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    handleRemoveDevice(dev.id);
+                                  }}
+                                  className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-red-600 dark:hover:bg-[#1E2636] dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </section>
@@ -1625,7 +2141,7 @@ export default function App() {
                 <EventLogPanel
                   events={events}
                   onClear={() => setEvents([])}
-                  className="h-[210px] sm:h-[260px]"
+                  className="h-[180px] sm:h-[195px] xl:h-[215px]"
                 />
               </div>
               </div>

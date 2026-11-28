@@ -1152,7 +1152,7 @@ pre{white-space:pre-wrap;word-break:break-all;font:11px ui-monospace,Consolas,mo
  <div class="card"><h2>Active alert (what the phone receives)</h2><div id="alertinfo" class="t">No active alert</div><pre id="payload"></pre></div>
 </div>
 <div>
- <div class="card"><h2 id="maptitle">Live map</h2><div id="lmap" style="height:440px;border-radius:4px;display:none"></div><svg id="map" viewBox="0 0 560 420"></svg></div>
+ <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px"><h2 id="maptitle" style="margin:0">Live map</h2><span id="maplegend" class="t" style="font-size:11px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;border:2px solid #38bdf8;background:rgba(56,189,248,.22);vertical-align:middle;margin-right:4px"></span>Disaster-affected radius</span></div><div id="lmap" style="height:440px;border-radius:4px;display:none"></div><svg id="map" viewBox="0 0 560 420"></svg></div>
  <div class="card"><h2>Devices</h2><table><thead><tr><th>Device</th><th>Status</th><th>Battery</th><th>GPS source</th><th>Location</th><th>Next check-in</th></tr></thead><tbody id="devs"></tbody></table></div>
  <div class="card"><h2>What the firmware layer did (event log)</h2><div id="log"></div></div>
 </div></div>
@@ -1180,7 +1180,7 @@ function renderLeaflet(s,B){
    activeDevs.forEach(d=>{let bestI=-1,bestD=1e9;B.shelters.forEach((h,i)=>{const dist=hav(d.lat,d.lon,h.lat,h.lon);if(dist<bestD){bestD=dist;bestI=i}});if(bestI>=0)nearestByIdx.set(bestI,{dev:d,dist:bestD})});
   }else{nearestByIdx.set(0,{dev:null,dist:null})}
  }
- if(B){L.circle(B.region.center,{radius:B.region.radius_km*1000,color:'#ff3b3b',weight:2,dashArray:'6 4',fillOpacity:.07}).addTo(LG);
+ if(B){const affectedCircle=L.circle(B.region.center,{radius:B.region.radius_km*1000,color:'#2563eb',weight:2.5,dashArray:'6 4',fillColor:'#38bdf8',fillOpacity:.15}).bindTooltip(esc(B.type)+' affected radius ('+B.region.radius_km+' km)',{sticky:true}).addTo(LG);pts.push(B.region.center);
   B.shelters.forEach((h,i)=>{
    const match=nearestByIdx.get(i),isPrimary=Boolean(match);
    const dev=match&&match.dev;
@@ -1213,7 +1213,7 @@ function render(s){
  const R=Math.max(1,maxD*1.3),sc=170/R,cx=280,cy=210;
  const P=(la,lo)=>[cx+(lo-c[1])*111.32*Math.cos(c[0]*Math.PI/180)*sc,cy-(la-c[0])*110.57*sc];
  let m='';for(let i=1;i<10;i++){m+=`<line x1="${i*56}" y1="0" x2="${i*56}" y2="420" stroke="#141c24"/><line x1="0" y1="${i*42}" x2="560" y2="${i*42}" stroke="#141c24"/>`}
- if(B)m+=`<circle cx="${cx}" cy="${cy}" r="${B.region.radius_km*sc}" fill="rgba(255,59,59,.12)" stroke="#ff3b3b" stroke-dasharray="6 4"/>`;
+ if(B)m+=`<circle cx="${cx}" cy="${cy}" r="${B.region.radius_km*sc}" fill="rgba(56,189,248,.16)" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 4"/><text x="${cx}" y="${Math.max(14,cy-B.region.radius_km*sc-6)}" text-anchor="middle" fill="#38bdf8" font-size="10" font-weight="700">${esc(B.type)} affected (${B.region.radius_km} km)</text>`;
  if(B&&B.shelters.length){s.devices.forEach(d=>{if(d.lat==null)return;if(hav(d.lat,d.lon,B.region.center[0],B.region.center[1])>B.region.radius_km)return;let best=null,bestD=1e9;B.shelters.forEach(h=>{const x=hav(d.lat,d.lon,h.lat,h.lon);if(x<bestD){bestD=x;best=h}});if(best){const[x1,y1]=P(d.lat,d.lon),[x2,y2]=P(best.lat,best.lon);m+=`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 4"/>`}})}
  if(B)B.shelters.forEach(h=>{const[x,y]=P(h.lat,h.lon);m+=`<rect x="${x-6}" y="${y-6}" width="12" height="12" fill="#3ddc97"/><text x="${x+10}" y="${y+4}" fill="#9aa7b2" font-size="10">${esc(h.name.replace(' (demo)',''))}</text>`});
  s.devices.forEach(d=>{if(d.lat==null)return;const[x,y]=P(d.lat,d.lon),col=COL[d.status]||'#6b7785';

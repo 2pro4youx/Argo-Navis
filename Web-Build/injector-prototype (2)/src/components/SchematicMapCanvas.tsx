@@ -9,11 +9,27 @@ import {
 } from '../core/argoEngine';
 import { useThemeMode } from '../utils/themeStore';
 
+export interface SchematicDeviceMarker {
+  id: string;
+  location: GeoPoint;
+  status: 'IDLE' | 'ALERTED' | 'EVACUATING' | 'CHECKED_IN' | 'ESCALATED';
+  selected?: boolean;
+}
+
+const SCHEMATIC_STATUS_COLOR: Record<SchematicDeviceMarker['status'], string> = {
+  IDLE: '#2563EB',
+  ALERTED: '#F59E0B',
+  EVACUATING: '#0284C7',
+  CHECKED_IN: '#10B981',
+  ESCALATED: '#EF4444',
+};
+
 interface SchematicMapCanvasProps {
   userLocation: GeoPoint;
   shelters: Shelter[];
   region?: AlertRegion | null;
   gpsAccuracyM?: number | null;
+  devices?: SchematicDeviceMarker[];
   compact?: boolean;
   forceDark?: boolean;
 }
@@ -35,6 +51,7 @@ export function SchematicMapCanvas({
   shelters,
   region = null,
   gpsAccuracyM = null,
+  devices,
   compact = false,
   forceDark = false,
 }: SchematicMapCanvasProps) {
@@ -84,8 +101,13 @@ export function SchematicMapCanvas({
       }
       ctx.stroke();
 
-      // Include user + shelters + route waypoints (and region center when no shelters)
+      // Include user + all simulated devices + shelters + route waypoints (and region center when no shelters)
       const viewportPoints: GeoPoint[] = [userLocation];
+      if (devices) {
+        for (const d of devices) {
+          viewportPoints.push(d.location);
+        }
+      }
       for (const s of shelters) {
         viewportPoints.push({ lat: s.lat, lon: s.lon });
         if (s.route) {
@@ -273,7 +295,32 @@ export function SchematicMapCanvas({
         }
       }
 
-      // Draw user as a blue dot with crisp white border & halo
+      // Draw secondary simulated devices (if multi-device mode is active)
+      if (devices && devices.length > 0) {
+        for (const dev of devices) {
+          if (dev.selected) continue;
+          const pos = viewport.project(dev.location.lat, dev.location.lon);
+          const fill = SCHEMATIC_STATUS_COLOR[dev.status];
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, 7, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = fill;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, 5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = isLight ? '#0F172A' : '#E2E8F0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(dev.id, Math.min(w - 36, pos.x + 9), pos.y);
+        }
+      }
+
+      // Draw primary/selected user as a blue dot with crisp white border & halo
       ctx.fillStyle = 'rgba(59, 130, 246, 0.25)';
       ctx.beginPath();
       ctx.arc(userPos.x, userPos.y, 15, 0, Math.PI * 2);
@@ -319,7 +366,7 @@ export function SchematicMapCanvas({
     const observer = new ResizeObserver(render);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [userLocation, shelters, region, gpsAccuracyM, compact, effectiveTheme]);
+  }, [userLocation, shelters, region, gpsAccuracyM, devices, compact, effectiveTheme]);
 
   return (
     <div ref={containerRef} className="relative h-full w-full overflow-hidden">
