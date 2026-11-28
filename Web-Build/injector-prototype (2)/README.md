@@ -54,7 +54,8 @@ When a cryptographically signed, geofenced disaster alert arrives, the app:
 - ⏱️ **Jittered Exponential Backoff:** Replaced fixed 2-second polling in `AlertService.kt` with jittered exponential backoff (`2s` up to `30s`) on gateway failures, plus immediate reset on manual poll.
 
 ### 🧩 Android UI Fixture & Lifecycle Updates
-- 🗺️ **Split-Pane Map Clipping Fix:** Updated Screen 2 in `AlertActivity.kt` to use `weight(0.60f)` / `weight(0.40f)` with `clipToBounds()` and solid panel background (`0xFF090B0E`), and enabled `clipChildren`, `clipToPadding`, and `clipToOutline` on `osmdroid` `MapView` in `StreetMap.kt` so map tiles never overlap the protocol/check-in panel.
+- 📍 **GPS Container Overflow Fix:** Fixed the GPS/evacuation map container (`StreetEvacuationMap` in `AlertActivity.kt` and `StreetMap.kt`) that previously overflowed over surrounding UI elements by constraining the container to `weight(0.60f)` with `Modifier.clipToBounds()` and enforcing `clipChildren`, `clipToPadding`, and `clipToOutline` on `MapView`.
+- 🗺️ **Split-Pane Panel Isolation:** Paired the clipped top container with a `weight(0.40f)` + `clipToBounds()` bottom protocol/check-in panel and solid background (`0xFF090B0E`) in `AlertActivity.kt` so map tiles never bleed over evacuation instructions or the check-in ring.
 - 🧹 **Clean Takeover Teardown:** Added `AlertService.cancelAlarmNotification(this)` on `AlertActivity` launch, reactive `AlertStateHolder.state` collection + `onResume()` verification, and `finishAndRemoveTask()` so `ALL_CLEAR` cleanly dismisses the takeover activity and removes it from Recents.
 - ⏳ **30-Minute Lock-Task Safety Cap:** Added `MAX_LOCK_TASK_DURATION_MS` (`30m`) in `AlertActivity.kt` to automatically release kiosk `LockTask` mode (`LOCK_TASK_TIMEOUT`) if an alert remains un-cleared.
 
