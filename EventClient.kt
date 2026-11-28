@@ -11,18 +11,22 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 
 object EventClient {
 
     private const val TAG = "ArgoEventClient"
-    const val DEFAULT_BASE_URL = "http://10.0.2.2:8000"
-    const val DEVICE_ID = "nord5"
+    val DEFAULT_BASE_URL: String = if (BuildConfig.DEBUG) "http://10.0.2.2:8000" else BuildConfig.ARGO_FIREBASE_URL
     private const val PREFS_NAME = "argo_alert_config"
     private const val KEY_SERVER_URL = "server_url"
+    private const val KEY_DEVICE_ID = "device_id"
 
     @Volatile
     private var baseUrl: String = DEFAULT_BASE_URL
+
+    @Volatile
+    private var deviceId: String = ""
 
     private val eventExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "argo-event-post").apply { isDaemon = true }
@@ -36,6 +40,14 @@ object EventClient {
             if (!saved.isNullOrBlank()) {
                 baseUrl = saved.trim().trimEnd('/')
                 AlertStateHolder.updateServerUrl(baseUrl)
+            }
+            val savedDeviceId = prefs.getString(KEY_DEVICE_ID, null)
+            deviceId = if (!savedDeviceId.isNullOrBlank()) {
+                savedDeviceId.trim().take(64)
+            } else {
+                UUID.randomUUID().toString().also {
+                    prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+                }
             }
         }
     }
@@ -60,7 +72,7 @@ object EventClient {
         val query = String.format(
             Locale.US,
             "device=%s&lat=%.6f&lon=%.6f&battery=%d&src=%s",
-            URLEncoder.encode(DEVICE_ID, "UTF-8"),
+            URLEncoder.encode(deviceId, "UTF-8"),
             lat,
             lon,
             batteryPct,
@@ -108,7 +120,7 @@ object EventClient {
         var conn: HttpURLConnection? = null
         try {
             val payload = JSONObject().apply {
-                put("device", DEVICE_ID)
+                put("device", deviceId)
                 put("event", event)
                 put("detail", detail)
                 put("lat", lat)

@@ -13,13 +13,25 @@ data class ActiveAlertState(
     val clearNonce: Long = 0L,
     val transportMode: TransportMode = TransportMode.DUAL,
     val firebaseChannel: String = EventClient.DEFAULT_FIREBASE_CHANNEL,
-    val deviceId: String = EventClient.DEFAULT_DEVICE_ID,
+    val deviceId: String = "",
     val firebaseStatus: String = "Connecting...",
     val serverUrl: String = EventClient.DEFAULT_BASE_URL,
     val lastPollStatus: String = "Starting...",
+    val securityDiagnostic: String? = null,
+    val lockTaskTimedOut: Boolean = false,
     val mockLocationOverride: GeoPoint? = null,
     val mockBatteryOverride: Int? = null,
-)
+    val localShelters: List<Shelter> = emptyList(),
+) {
+    fun effectiveShelters(): List<Shelter> {
+        val alertShelters = alert?.shelters.orEmpty()
+        return if (localShelters.isEmpty()) {
+            alertShelters
+        } else {
+            LocalShelterResolver.mergeShelters(userLocation, localShelters, alertShelters)
+        }
+    }
+}
 
 object AlertStateHolder {
 
@@ -37,7 +49,23 @@ object AlertStateHolder {
             reservePowerActive = reservePowerActive,
             userLocation = location,
             batteryPct = batteryPct,
+            lockTaskTimedOut = false,
+            localShelters = emptyList(),
         )
+    }
+
+    fun updateAlertPayload(alert: AlertPayload) {
+        val current = _state.value
+        if (current.alert?.alertId == alert.alertId) {
+            _state.value = current.copy(alert = alert)
+        }
+    }
+
+    fun updateLocalShelters(alertId: String, shelters: List<Shelter>) {
+        val current = _state.value
+        if (current.alert?.alertId == alertId) {
+            _state.value = current.copy(localShelters = shelters)
+        }
     }
 
     fun updateLocation(location: GeoPoint, source: String = _state.value.locationSource) {
@@ -87,6 +115,14 @@ object AlertStateHolder {
         _state.value = _state.value.copy(lastPollStatus = status)
     }
 
+    fun updateSecurityDiagnostic(diagnostic: String?) {
+        _state.value = _state.value.copy(securityDiagnostic = diagnostic)
+    }
+
+    fun updateLockTaskTimedOut(timedOut: Boolean) {
+        _state.value = _state.value.copy(lockTaskTimedOut = timedOut)
+    }
+
     fun setMockLocation(point: GeoPoint?) {
         _state.value = _state.value.copy(
             mockLocationOverride = point,
@@ -108,6 +144,8 @@ object AlertStateHolder {
         _state.value = _state.value.copy(
             alert = null,
             reservePowerActive = false,
+            lockTaskTimedOut = false,
+            localShelters = emptyList(),
             clearNonce = _state.value.clearNonce + 1L,
         )
     }

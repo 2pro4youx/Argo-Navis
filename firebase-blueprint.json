@@ -2,13 +2,13 @@
   "entities": {
     "ChannelAlert": {
       "title": "ChannelAlert",
-      "description": "Signed emergency alert state for an Argo Navis gateway channel.",
+      "description": "Signed emergency alert state for an Argo Navis gateway channel (written only via Admin SDK).",
       "type": "object",
       "properties": {
         "channel_id": {
           "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
+          "minLength": 3,
+          "maxLength": 48,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Gateway channel identifier shared between the Python server and Android devices."
         },
@@ -21,17 +21,26 @@
         "payload": {
           "type": "string",
           "maxLength": 65536,
-          "description": "Canonical JSON payload string verified by HMAC-SHA256 on devices."
+          "description": "Canonical JSON payload string containing issued_at, nonce, and alert_id verified by HMAC-SHA256."
         },
         "sig": {
           "type": "string",
           "maxLength": 128,
           "description": "HMAC-SHA256 hex signature over payload."
         },
+        "clear_ts": {
+          "type": "number",
+          "description": "UTC epoch seconds when all-clear was signed."
+        },
+        "clear_nonce": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Unique nonce for the all-clear token."
+        },
         "clear_sig": {
           "type": "string",
           "maxLength": 128,
-          "description": "HMAC-SHA256 hex signature over alert_id|CLEARED."
+          "description": "HMAC-SHA256 hex signature over alert_id|CLEARED|clear_ts|clear_nonce."
         },
         "alg": {
           "type": "string",
@@ -52,15 +61,21 @@
     },
     "DeviceTelemetryDoc": {
       "title": "DeviceTelemetryDoc",
-      "description": "Live telemetry and evacuation status reported by an Android emergency device.",
+      "description": "Live telemetry and evacuation status reported by an authenticated Android device keyed by Firebase Auth UID.",
       "type": "object",
       "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Firebase Anonymous Auth UID owning this telemetry path."
+        },
         "id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Device identifier."
+          "description": "Per-install random UUID device identifier."
         },
         "status": {
           "type": "string",
@@ -70,11 +85,11 @@
         },
         "lat": {
           "type": "number",
-          "description": "Latitude in decimal degrees."
+          "description": "Latitude in decimal degrees (-90..90)."
         },
         "lon": {
           "type": "number",
-          "description": "Longitude in decimal degrees."
+          "description": "Longitude in decimal degrees (-180..180)."
         },
         "has_fix": {
           "type": "boolean",
@@ -86,7 +101,7 @@
         },
         "src": {
           "type": "string",
-          "maxLength": 32,
+          "maxLength": 24,
           "description": "Location provider source (gps, network, mock, none)."
         },
         "last_seen": {
@@ -98,13 +113,19 @@
           "description": "Unix timestamp in seconds for next check-in deadline, or 0 if none."
         }
       },
-      "required": ["id", "status", "lat", "lon", "has_fix", "battery", "src", "last_seen", "deadline"]
+      "required": ["uid", "id", "status", "lat", "lon", "has_fix", "battery", "src", "last_seen", "deadline"]
     },
     "DeviceEventDoc": {
       "title": "DeviceEventDoc",
-      "description": "Audit log event emitted by a device or gateway on an emergency channel.",
+      "description": "Append-only audit log event emitted by an authenticated device on its own UID subtree.",
       "type": "object",
       "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Firebase Anonymous Auth UID owning this event log."
+        },
         "ts": {
           "type": "number",
           "description": "Unix timestamp in seconds."
@@ -114,27 +135,27 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Device or gateway identifier."
+          "description": "Per-install device UUID."
         },
         "kind": {
           "type": "string",
           "minLength": 1,
           "maxLength": 48,
           "pattern": "^[A-Z0-9_]+$",
-          "description": "Event type code."
+          "description": "Event type code from the allowlist."
         },
         "detail": {
           "type": "string",
-          "maxLength": 512,
+          "maxLength": 256,
           "description": "Human-readable event detail."
         },
         "lat": {
           "type": "number",
-          "description": "Latitude in decimal degrees."
+          "description": "Latitude in decimal degrees (-90..90)."
         },
         "lon": {
           "type": "number",
-          "description": "Longitude in decimal degrees."
+          "description": "Longitude in decimal degrees (-180..180)."
         },
         "has_coords": {
           "type": "boolean",
@@ -145,7 +166,7 @@
           "description": "Check-in interval in seconds, or 0 if not applicable."
         }
       },
-      "required": ["ts", "device", "kind", "detail", "lat", "lon", "has_coords", "interval_s"]
+      "required": ["uid", "ts", "device", "kind", "detail", "lat", "lon", "has_coords", "interval_s"]
     }
   },
   "firestore": {
@@ -153,13 +174,13 @@
       "schema": "ChannelAlert",
       "description": "Active or cleared signed alert state for a specific Argo Navis gateway channel."
     },
-    "/channels/{channelId}/devices/{deviceId}": {
+    "/channels/{channelId}/devices/{uid}": {
       "schema": "DeviceTelemetryDoc",
-      "description": "Registered devices and live telemetry on the channel."
+      "description": "Authenticated device telemetry scoped strictly by Firebase Auth UID."
     },
-    "/channels/{channelId}/events/{eventId}": {
+    "/channels/{channelId}/events/{uid}/items/{eventId}": {
       "schema": "DeviceEventDoc",
-      "description": "Chronological emergency lifecycle events on the channel."
+      "description": "Chronological append-only emergency lifecycle events scoped by Firebase Auth UID."
     }
   }
 }

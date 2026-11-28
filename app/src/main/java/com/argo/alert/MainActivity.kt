@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                     deviceId = state.deviceId,
                     serverUrl = state.serverUrl,
                     pollStatus = state.lastPollStatus,
+                    securityDiagnostic = state.securityDiagnostic,
                     location = state.userLocation,
                     locationSource = state.locationSource,
                     batteryPct = state.batteryPct,
@@ -131,9 +132,15 @@ class MainActivity : ComponentActivity() {
                     onSaveServerUrl = { url ->
                         if (EventClient.setBaseUrl(applicationContext, url)) {
                             AlertService.pollNow(applicationContext)
-                            showToast("Gateway URL saved: ${EventClient.getBaseUrl()}")
+                            showToast("Gateway URL saved")
                         } else {
-                            showToast("Enter a valid URL (e.g. 192.168.1.5:8000)")
+                            showToast(
+                                if (BuildConfig.DEBUG) {
+                                    "Blocked: allowlisted HTTPS or 10.0.2.2/127.0.0.1 only"
+                                } else {
+                                    "Blocked: allowlisted HTTPS hosts only"
+                                }
+                            )
                         }
                     },
                     onSetMockLocation = { point ->
@@ -300,6 +307,7 @@ private fun BootstrapScreen(
     deviceId: String,
     serverUrl: String,
     pollStatus: String,
+    securityDiagnostic: String?,
     location: GeoPoint,
     locationSource: String,
     batteryPct: Int,
@@ -379,6 +387,14 @@ private fun BootstrapScreen(
             "Device Owner (Lock Task)",
             if (isDeviceOwner) "Provisioned" else "Optional on personal phone",
         )
+        if (!securityDiagnostic.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            StatusLine(
+                "Alert Verification Warning",
+                securityDiagnostic,
+                valueColor = Color(0xFFF87171),
+            )
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
         SectionLabel("Transport Mode (Firebase + IP Side-by-Side)")
@@ -504,31 +520,33 @@ private fun BootstrapScreen(
                 modifier = Modifier.weight(1f),
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            CompactActionButton(
-                label = "USB 127.0.0.1",
-                selected = serverUrl == "http://127.0.0.1:8000",
-                activeColor = Color(0xFF2563EB),
-                onClick = {
-                    urlInput = "http://127.0.0.1:8000"
-                    onSaveServerUrl("http://127.0.0.1:8000")
-                },
-                modifier = Modifier.weight(1f),
-            )
-            CompactActionButton(
-                label = "Emu 10.0.2.2",
-                selected = serverUrl == "http://10.0.2.2:8000",
-                activeColor = Color(0xFF2563EB),
-                onClick = {
-                    urlInput = "http://10.0.2.2:8000"
-                    onSaveServerUrl("http://10.0.2.2:8000")
-                },
-                modifier = Modifier.weight(1f),
-            )
+        if (BuildConfig.DEBUG) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactActionButton(
+                    label = "USB 127.0.0.1",
+                    selected = serverUrl == "http://127.0.0.1:8000",
+                    activeColor = Color(0xFF2563EB),
+                    onClick = {
+                        urlInput = "http://127.0.0.1:8000"
+                        onSaveServerUrl("http://127.0.0.1:8000")
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                CompactActionButton(
+                    label = "Emu 10.0.2.2",
+                    selected = serverUrl == "http://10.0.2.2:8000",
+                    activeColor = Color(0xFF2563EB),
+                    onClick = {
+                        urlInput = "http://10.0.2.2:8000"
+                        onSaveServerUrl("http://10.0.2.2:8000")
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

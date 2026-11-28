@@ -13,11 +13,15 @@ DEVICE  = a terminal "phone" that verifies signatures, checks the region, runs t
           demo if the emulator misbehaves. The Android app talks to the same HTTP endpoints.
 """
 import argparse
+from collections import deque
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 import time
@@ -26,15 +30,85 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SECRET = b"argo-demo-shared-secret"  # DEMO ONLY. A real system uses asymmetric signatures, key in secure hardware.
-DEFAULT_FIREBASE_URL = "https://argo-navis-ad84c-default-rtdb.asia-southeast1.firebasedatabase.app"
-FIREBASE_URL = os.environ.get("ARGO_FIREBASE_URL", DEFAULT_FIREBASE_URL).strip().rstrip("/")
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv(env_path: Path):
+    """Load KEY=VALUE pairs from a local .env file into os.environ (stdlib only)."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError as e:
+        print(f"[env] warning reading .env: {e.__class__.__name__}", flush=True)
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+_RAW_HMAC_SECRET = os.environ.get("ARGO_HMAC_SECRET", "").strip()
+SECRET = _RAW_HMAC_SECRET.encode("utf-8") if _RAW_HMAC_SECRET else b""
+FIREBASE_URL = (
+    os.environ.get("ARGO_FIREBASE_URL")
+    or os.environ.get("FIREBASE_DATABASE_URL")
+    or os.environ.get("FIREBASE_URL")
+    or ""
+).strip().rstrip("/")
+FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "").strip()
+FIREBASE_AUTH = (
+    os.environ.get("ARGO_FIREBASE_AUTH")
+    or os.environ.get("FIREBASE_DATABASE_SECRET")
+    or ""
+).strip()
+SERVICE_ACCOUNT_PATH = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+
+MAX_BODY_BYTES = 4096
+RATE_LIMIT_MAX = 60
+RATE_LIMIT_WINDOW_S = 60.0
+MAX_PAST_SKEW_S = 120
+MAX_FUTURE_SKEW_S = 60
+MAX_SEEN_NONCES = 100
+
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SRC_RE = re.compile(r"^[A-Za-z0-9_.-]{1,24}$")
+ALLOWED_EVENTS = {
+    "ALERT_RECEIVED",
+    "SIGNATURE_OK",
+    "SIGNATURE_FAIL",
+    "STALE_ALERT",
+    "OUT_OF_REGION",
+    "IN_REGION",
+    "RESERVE_POWER_ACTIVE",
+    "SIREN_ON",
+    "SLIDER_CONFIRMED",
+    "NEAREST_SHELTER",
+    "CHECKIN",
+    "ESCALATED",
+    "ALL_CLEAR",
+    "LOCK_TASK_TIMEOUT",
+}
+
 _SEEN_FB_EVENTS = set()
+_ENRICHED_LOCS = set()
 _FB_EPOCH = 0
 _FB_RESETTING = False
+_RATE_BUCKETS = {}
+_OAUTH_TOKEN_CACHE = {"token": "", "expires_at": 0.0}
+_DEPRECATED_POLL_WARNED = False
 OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
-SHELTER_CACHE = Path("data/shelters_cache.json")
-ROUTE_CACHE = Path("data/routes_cache.json")
+SHELTER_CACHE = BASE_DIR / "data" / "shelters_cache.json"
+ROUTE_CACHE = BASE_DIR / "data" / "routes_cache.json"
 # Free walking routes from the FOSSGIS OSRM demo server (OpenStreetMap data). Fair use: ~1 request/second.
 ROUTING_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/foot/{lo1},{la1};{lo2},{la2}?overview=full&geometries=geojson"
 WALK_KMH = 5.0
@@ -78,18 +152,38 @@ LOCK = threading.RLock()
 STATE = {"alert": None, "devices": {}, "events": []}
 
 
+def _require_secret():
+    if not SECRET:
+        raise SystemExit(
+            "ERROR: ARGO_HMAC_SECRET environment variable is required. "
+            "Export ARGO_HMAC_SECRET or set it in Python File/.env."
+        )
+
+
 # ------------------------------------------------------------ signing ----
 def sign(payload: str) -> str:
+    _require_secret()
     return hmac.new(SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def verify(alert: dict) -> bool:
+    if not SECRET:
+        return False
     return hmac.compare_digest(sign(alert["payload"]), alert.get("sig", ""))
 
 
 def verify_clear(alert: dict) -> bool:
-    aid = json.loads(alert["payload"])["alert_id"]
-    return hmac.compare_digest(sign(f"{aid}|CLEARED"), alert.get("clear_sig", ""))
+    if not SECRET:
+        return False
+    try:
+        aid = json.loads(alert["payload"])["alert_id"]
+    except Exception:
+        return False
+    clear_ts = alert.get("clear_ts")
+    clear_nonce = alert.get("clear_nonce")
+    if not clear_ts or not clear_nonce:
+        return False
+    return hmac.compare_digest(sign(f"{aid}|CLEARED|{clear_ts}|{clear_nonce}"), str(alert.get("clear_sig", "")))
 
 
 def _demo_shelters(lat, lon):
@@ -138,15 +232,38 @@ def pick_shelters(elements, lat, lon, n=5, max_per_kind=2):
     return out
 
 
+def _with_distances(items, lat, lon):
+    out = []
+    for sh in items:
+        s = dict(sh)
+        s["distance_km"] = round(haversine_km(lat, lon, float(s["lat"]), float(s["lon"])), 2)
+        out.append(s)
+    out.sort(key=lambda x: x["distance_km"])
+    return out
+
+
+def _nearest_cached_shelters(cache, lat, lon, max_km=5.0):
+    best_key, best_d = None, max_km
+    for k in cache:
+        try:
+            k_lat, k_lon = (float(p) for p in k.split(",", 1))
+            d = haversine_km(lat, lon, k_lat, k_lon)
+            if d <= best_d:
+                best_key, best_d = k, d
+        except Exception:
+            continue
+    return _with_distances(cache[best_key], lat, lon) if best_key else None
+
+
 def find_shelters(lat, lon, n=5):
-    """Nearest real buildings. Cached on disk; falls back to demo shelters if offline."""
+    """Nearest real buildings. Cached on disk; falls back to nearby cache or demo shelters if offline."""
     key = f"{lat:.3f},{lon:.3f}"
     try:
         cache = json.loads(SHELTER_CACHE.read_text())
     except Exception:
         cache = {}
     if key in cache:
-        return cache[key], "OpenStreetMap (cached)"
+        return _with_distances(cache[key], lat, lon), "OpenStreetMap (cached)"
     try:
         found = []
         for radius in (2500, 6000, 15000):
@@ -160,6 +277,9 @@ def find_shelters(lat, lon, n=5):
         SHELTER_CACHE.write_text(json.dumps(cache, indent=1))
         return found, "OpenStreetMap"
     except Exception as e:
+        nearby = _nearest_cached_shelters(cache, lat, lon, max_km=5.0)
+        if nearby:
+            return nearby, "OpenStreetMap (nearby cache)"
         print(f"[shelters] lookup failed ({e}); using demo shelters", flush=True)
         return _demo_shelters(lat, lon), "DEMO shelters (offline fallback)"
 
@@ -212,12 +332,130 @@ def attach_routes(center, shelters, max_n=3):
     return out
 
 
+def _merge_shelters(*shelter_lists):
+    merged = []
+    index_by_key = {}
+    for slist in shelter_lists:
+        for raw in slist:
+            sh = dict(raw)
+            coord_key = (round(float(sh["lat"]), 4), round(float(sh["lon"]), 4))
+            name_key = sh.get("name", "").strip().lower()
+            existing_idx = index_by_key.get(coord_key)
+            if existing_idx is None and name_key:
+                existing_idx = index_by_key.get(name_key)
+            if existing_idx is None:
+                idx = len(merged)
+                merged.append(sh)
+                index_by_key[coord_key] = idx
+                if name_key:
+                    index_by_key[name_key] = idx
+            else:
+                if len(sh.get("route") or []) > len(merged[existing_idx].get("route") or []):
+                    merged[existing_idx] = sh
+    return merged
+
+
+def _collect_region_shelters(center, radius_km, devices):
+    """Collect shelters and walking routes for both in-region live devices and alert center."""
+    in_region = [
+        d for d in devices
+        if d.get("lat") is not None and d.get("lon") is not None and d.get("src") != "none"
+        and haversine_km(center[0], center[1], float(d["lat"]), float(d["lon"])) <= radius_km
+    ]
+    in_region.sort(key=lambda d: d.get("last_seen") or 0, reverse=True)
+
+    origins = []
+    for d in in_region:
+        pt = (float(d["lat"]), float(d["lon"]))
+        if all(haversine_km(pt[0], pt[1], o[0], o[1]) > 1.5 for o in origins):
+            origins.append(pt)
+        if len(origins) >= 4:
+            break
+
+    if all(haversine_km(center[0], center[1], o[0], o[1]) > 1.5 for o in origins):
+        origins.append((float(center[0]), float(center[1])))
+
+    all_lists = []
+    sources = []
+    for orig in origins:
+        found, src = find_shelters(orig[0], orig[1], n=5)
+        found = attach_routes(orig, found, max_n=3)
+        all_lists.append(found)
+        if src not in sources:
+            sources.append(src)
+
+    merged = _merge_shelters(*all_lists) if all_lists else _demo_shelters(*center)
+    return merged, " + ".join(sources) if sources else "demo"
+
+
+def _maybe_enrich_alert_for_device(dev_lat, dev_lon, src=None):
+    """If an in-region device has no shelter within 5 km in the active alert, enrich & re-sign."""
+    if dev_lat is None or dev_lon is None or src == "none":
+        return
+    try:
+        dlat, dlon = float(dev_lat), float(dev_lon)
+    except (TypeError, ValueError):
+        return
+    with LOCK:
+        alert = STATE["alert"]
+        if not alert or alert.get("status") != "ACTIVE" or not verify(alert):
+            return
+        try:
+            body = json.loads(alert["payload"])
+        except Exception:
+            return
+        r = body.get("region") or {}
+        rc = r.get("center") or [0, 0]
+        if haversine_km(dlat, dlon, rc[0], rc[1]) > float(r.get("radius_km", 0)):
+            return
+        existing = body.get("shelters") or []
+        if any(haversine_km(dlat, dlon, s["lat"], s["lon"]) <= 5.0 for s in existing):
+            return
+        aid = body.get("alert_id", "")
+        enrich_key = f"{aid}|{dlat:.2f},{dlon:.2f}"
+        if enrich_key in _ENRICHED_LOCS:
+            return
+        _ENRICHED_LOCS.add(enrich_key)
+
+    def _run():
+        found, src_label = find_shelters(dlat, dlon, n=5)
+        found = attach_routes((dlat, dlon), found, max_n=3)
+        alert_snapshot = None
+        with LOCK:
+            cur = STATE["alert"]
+            if not cur or cur.get("status") != "ACTIVE" or not verify(cur):
+                return
+            try:
+                cur_body = json.loads(cur["payload"])
+            except Exception:
+                return
+            if cur_body.get("alert_id") != aid:
+                return
+            cur_body["issued_at"] = int(time.time())
+            cur_body["nonce"] = uuid.uuid4().hex[:16]
+            cur_body["shelters"] = _merge_shelters(found, cur_body.get("shelters") or [])
+            prev_src = cur_body.get("shelter_source", "")
+            if src_label and src_label not in prev_src:
+                cur_body["shelter_source"] = f"{prev_src} + {src_label}".strip(" +")
+            payload = json.dumps(cur_body, sort_keys=True, separators=(",", ":"))
+            cur["payload"] = payload
+            cur["sig"] = sign(payload)
+            log_event("GATEWAY", "SHELTERS_ENRICHED",
+                      f"+{len(found)} local shelters ({src_label})")
+            alert_snapshot = dict(cur)
+        if alert_snapshot:
+            _fb_push_alert_async(alert_snapshot)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def make_alert(place, atype, severity, radius_km, interval_s, forged=False,
                center=None, shelters=None, shelter_source="demo"):
     lat, lon = center or CITIES.get(place, CITIES["Bhopal"])
     now = int(time.time())
     body = {
-        "alert_id": uuid.uuid4().hex[:8], "type": atype, "severity": severity,
+        "alert_id": uuid.uuid4().hex[:8], "nonce": uuid.uuid4().hex[:16],
+        "type": atype, "severity": severity,
         "headline": f"{severity} {atype} ALERT: {place}",
         "issued_at": now, "valid_until": now + 3 * 3600,
         "region": {"shape": "circle", "center": [round(lat, 6), round(lon, 6)], "radius_km": radius_km},
@@ -244,6 +482,62 @@ STATUS_FOR = {"SIREN_ON": "ALERTED", "SLIDER_CONFIRMED": "EVACUATING",
               "CHECKIN": "CHECKED_IN", "ESCALATED": "ESCALATED", "ALL_CLEAR": "IDLE"}
 
 
+def _clean_device_id(raw):
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    return s if DEVICE_ID_RE.match(s) else None
+
+
+def _clean_coord(val, low, high):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("boolean not allowed for coordinate")
+    f = float(val)
+    if not math.isfinite(f) or f < low or f > high:
+        raise ValueError(f"coordinate out of range [{low}, {high}]")
+    return f
+
+
+def _clean_battery(val):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("boolean not allowed for battery")
+    b = int(val)
+    if b < 0 or b > 100:
+        raise ValueError("battery must be in 0..100")
+    return b
+
+
+def _clean_src(raw):
+    if raw is None:
+        return "unknown"
+    if not isinstance(raw, str):
+        raise ValueError("src must be string")
+    s = raw.strip()
+    if not s or not SRC_RE.match(s):
+        raise ValueError("invalid src")
+    return s
+
+
+def _check_rate_limit(device_id):
+    now = time.time()
+    with LOCK:
+        if len(_RATE_BUCKETS) > 1000 and device_id not in _RATE_BUCKETS:
+            oldest = min(_RATE_BUCKETS, key=lambda k: _RATE_BUCKETS[k][-1] if _RATE_BUCKETS[k] else 0)
+            _RATE_BUCKETS.pop(oldest, None)
+        bucket = _RATE_BUCKETS.setdefault(device_id, deque())
+        cutoff = now - RATE_LIMIT_WINDOW_S
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_MAX:
+            return False
+        bucket.append(now)
+        return True
+
+
 def touch_device(dev, lat=None, lon=None, battery=None, src=None):
     d = STATE["devices"].setdefault(dev, {"id": dev, "status": "IDLE", "lat": None, "lon": None,
                                           "battery": None, "last_seen": 0, "deadline": None, "src": "-"})
@@ -259,27 +553,113 @@ def touch_device(dev, lat=None, lon=None, battery=None, src=None):
     return d
 
 
-def apply_event(data):
-    dev = data.get("device", "dev1")
-    kind = data.get("event", "UNKNOWN")
-    lat, lon = data.get("lat"), data.get("lon")
+def apply_event(data, strict=False):
+    dev = _clean_device_id(data.get("device"))
+    if not dev:
+        if strict:
+            raise ValueError("invalid device ID")
+        return False
+    kind = data.get("event")
+    if not isinstance(kind, str) or kind not in ALLOWED_EVENTS:
+        if strict:
+            raise ValueError("event type not in allowlist")
+        return False
+    lat = _clean_coord(data.get("lat"), -90.0, 90.0)
+    lon = _clean_coord(data.get("lon"), -180.0, 180.0)
+    raw_detail = data.get("detail", "")
+    detail = str(raw_detail if raw_detail is not None else "").replace("\n", " ").replace("\r", " ")[:256]
+    iv_raw = data.get("interval_s")
+    iv = None
+    if iv_raw is not None:
+        if isinstance(iv_raw, bool):
+            raise ValueError("invalid interval_s")
+        iv = int(iv_raw)
+        if iv < 1 or iv > 86400:
+            raise ValueError("interval_s out of bounds")
+
     d = touch_device(dev, lat, lon)
-    log_event(dev, kind, data.get("detail", ""), lat, lon)
+    log_event(dev, kind, detail, lat, lon)
     if kind in STATUS_FOR:
         d["status"] = STATUS_FOR[kind]
-    iv = data.get("interval_s")
     if kind in ("SLIDER_CONFIRMED", "CHECKIN") and iv:
         d["deadline"] = time.time() + iv
     if kind in ("ESCALATED", "ALL_CLEAR"):
         d["deadline"] = None
+    return True
+
+
+def _b64url(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _get_service_account_token():
+    if not SERVICE_ACCOUNT_PATH:
+        return ""
+    now = time.time()
+    if _OAUTH_TOKEN_CACHE["token"] and _OAUTH_TOKEN_CACHE["expires_at"] - 60 > now:
+        return _OAUTH_TOKEN_CACHE["token"]
+    try:
+        sa = json.loads(Path(SERVICE_ACCOUNT_PATH).read_text(encoding="utf-8"))
+        header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        claims = _b64url(json.dumps({
+            "iss": sa["client_email"],
+            "scope": "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email",
+            "aud": "https://oauth2.googleapis.com/token",
+            "iat": int(now),
+            "exp": int(now) + 3600,
+        }, separators=(",", ":")).encode())
+        signing_input = f"{header}.{claims}".encode("ascii")
+        with tempfile.NamedTemporaryFile("w", delete=False) as kf:
+            kf.write(sa["private_key"])
+            key_path = kf.name
+        try:
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", key_path],
+                input=signing_input,
+                capture_output=True,
+                check=True,
+            )
+        finally:
+            try:
+                os.unlink(key_path)
+            except OSError:
+                pass
+        jwt_assertion = f"{header}.{claims}.{_b64url(proc.stdout)}"
+        form = urllib.parse.urlencode({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": jwt_assertion,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=form,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            tok = json.loads(r.read().decode("utf-8"))
+        _OAUTH_TOKEN_CACHE["token"] = tok["access_token"]
+        _OAUTH_TOKEN_CACHE["expires_at"] = now + float(tok.get("expires_in", 3600))
+        return _OAUTH_TOKEN_CACHE["token"]
+    except Exception as e:
+        print(f"[firebase] service-account auth error: {e.__class__.__name__}", flush=True)
+        return ""
 
 
 def _fb_request(path, method="GET", body=None):
     if not FIREBASE_URL:
         return None
+    target = f"{FIREBASE_URL}/{path.lstrip('/')}"
+    oauth_tok = _get_service_account_token()
+    if oauth_tok:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}access_token={urllib.parse.quote(oauth_tok, safe='')}"
+    elif FIREBASE_AUTH:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}auth={urllib.parse.quote(FIREBASE_AUTH, safe='')}"
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
-        f"{FIREBASE_URL}/{path.lstrip('/')}",
+        target,
         data=data,
         method=method,
         headers={"Content-Type": "application/json"},
@@ -300,7 +680,7 @@ def _fb_push_alert_async(alert_snapshot):
             else:
                 _fb_request("alert.json", method="PUT", body=alert_snapshot)
         except Exception as e:
-            print(f"[firebase] alert sync failed: {e}", flush=True)
+            print(f"[firebase] alert sync failed: {e.__class__.__name__}", flush=True)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -318,7 +698,7 @@ def _fb_reset_async():
                 try:
                     _fb_request(p, method="DELETE")
                 except Exception as e:
-                    print(f"[firebase] reset delete {p} failed: {e}", flush=True)
+                    print(f"[firebase] reset delete {p} failed: {e.__class__.__name__}", flush=True)
         finally:
             _FB_RESETTING = False
 
@@ -335,31 +715,51 @@ def _fb_sync_loop():
                 epoch = _FB_EPOCH
             devs = _fb_request("devices.json")
             evts = _fb_request("events.json")
+            newly_updated = []
             with LOCK:
                 if _FB_RESETTING or epoch != _FB_EPOCH:
                     time.sleep(0.5)
                     continue
                 if isinstance(devs, dict):
-                    for dev_id, info in devs.items():
+                    for dev_key, info in devs.items():
                         if not isinstance(info, dict):
                             continue
-                        d = touch_device(
-                            info.get("id", dev_id),
-                            info.get("lat"),
-                            info.get("lon"),
-                            info.get("battery"),
-                            info.get("src"),
-                        )
+                        try:
+                            dev_id = _clean_device_id(info.get("id") or dev_key)
+                            if not dev_id:
+                                continue
+                            lat_v = _clean_coord(info.get("lat"), -90.0, 90.0)
+                            lon_v = _clean_coord(info.get("lon"), -180.0, 180.0)
+                            bat_v = _clean_battery(info.get("battery"))
+                            src_v = _clean_src(info.get("src"))
+                        except (TypeError, ValueError):
+                            continue
+                        d = touch_device(dev_id, lat_v, lon_v, bat_v, src_v)
                         if isinstance(info.get("last_seen"), (int, float)):
                             d["last_seen"] = info["last_seen"]
+                        if lat_v is not None and lon_v is not None:
+                            newly_updated.append((lat_v, lon_v, src_v))
                 if isinstance(evts, dict):
-                    for key, ev in sorted(evts.items()):
-                        if key in _SEEN_FB_EVENTS or not isinstance(ev, dict):
+                    for bucket_key, bucket_val in sorted(evts.items()):
+                        if not isinstance(bucket_val, dict):
                             continue
-                        _SEEN_FB_EVENTS.add(key)
-                        apply_event(ev)
+                        # Handle UID-scoped /events/<uid>/<eventId> as well as legacy flat /events/<eventId>
+                        if "event" in bucket_val and "device" in bucket_val:
+                            entries = [(bucket_key, bucket_val)]
+                        else:
+                            entries = [(f"{bucket_key}/{ek}", ev) for ek, ev in sorted(bucket_val.items())]
+                        for seen_key, ev in entries:
+                            if seen_key in _SEEN_FB_EVENTS or not isinstance(ev, dict):
+                                continue
+                            _SEEN_FB_EVENTS.add(seen_key)
+                            try:
+                                apply_event(ev, strict=True)
+                            except (TypeError, ValueError):
+                                continue
+            for lat_v, lon_v, src_v in newly_updated:
+                _maybe_enrich_alert_for_device(lat_v, lon_v, src_v)
         except Exception as e:
-            print(f"[firebase] poll error: {e}", flush=True)
+            print(f"[firebase] poll error: {e.__class__.__name__}", flush=True)
         time.sleep(1.5)
 
 
@@ -387,25 +787,79 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_device_poll(self, raw_device, raw_lat, raw_lon, raw_battery, raw_src):
+        dev = _clean_device_id(raw_device)
+        if not dev:
+            return self._send({"error": "invalid device ID"}, 400)
+        if not _check_rate_limit(dev):
+            return self._send({"error": "rate limit exceeded"}, 429)
+        try:
+            lat_v = _clean_coord(raw_lat, -90.0, 90.0)
+            lon_v = _clean_coord(raw_lon, -180.0, 180.0)
+            bat_v = _clean_battery(raw_battery)
+            src_v = _clean_src(raw_src)
+        except (TypeError, ValueError) as e:
+            return self._send({"error": str(e)}, 400)
+        with LOCK:
+            touch_device(dev, lat_v, lon_v, bat_v, src_v)
+            resp = {"alert": STATE["alert"], "server_time": time.time()}
+        _maybe_enrich_alert_for_device(lat_v, lon_v, src_v)
+        return self._send(resp)
+
     def do_GET(self):
+        global _DEPRECATED_POLL_WARNED
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path == "/":
             return self._send(HTML, ctype="text/html; charset=utf-8")
-        with LOCK:
-            if u.path == "/api/state":
+        # DEPRECATED: keep GET /api/shelters working if needed; prefer POST /api/shelters
+        if u.path == "/api/shelters":
+            try:
+                lat = _clean_coord(q["lat"][0], -90.0, 90.0)
+                lon = _clean_coord(q["lon"][0], -180.0, 180.0)
+            except (KeyError, IndexError, TypeError, ValueError):
+                return self._send({"error": "valid lat and lon required"}, 400)
+            found, src = find_shelters(lat, lon, n=5)
+            found = attach_routes((lat, lon), found, max_n=3)
+            return self._send({"shelters": found, "source": src})
+        if u.path == "/api/state":
+            with LOCK:
                 return self._send(public_state())
-            if u.path == "/api/device/poll":
-                f = lambda k: float(q[k][0]) if k in q else None
-                b = int(q["battery"][0]) if "battery" in q else None
-                touch_device(q.get("device", ["dev1"])[0], f("lat"), f("lon"), b, q.get("src", ["unknown"])[0])
-                return self._send({"alert": STATE["alert"], "server_time": time.time()})
+        # DEPRECATED: query string sends coordinates in URL; prefer POST /api/device/poll
+        if u.path == "/api/device/poll":
+            if not _DEPRECATED_POLL_WARNED:
+                _DEPRECATED_POLL_WARNED = True
+                print("[deprecated] GET /api/device/poll called; migrate clients to POST /api/device/poll", flush=True)
+            return self._handle_device_poll(
+                q.get("device", [None])[0],
+                q["lat"][0] if "lat" in q else None,
+                q["lon"][0] if "lon" in q else None,
+                q["battery"][0] if "battery" in q else None,
+                q.get("src", ["unknown"])[0],
+            )
         self._send({"error": "not found"}, 404)
 
     def _create_alert(self, data):
         try:
+            atype = str(data.get("type", "FLOOD")).strip().upper()
+            if atype not in PROTOCOLS:
+                raise ValueError("invalid alert type")
+            severity = str(data.get("severity", "WARNING")).strip().upper()
+            if severity not in {"ADVISORY", "WATCH", "WARNING", "EXTREME"}:
+                raise ValueError("invalid alert severity")
+            if isinstance(data.get("radius_km", 15), bool):
+                raise ValueError("invalid radius_km")
+            radius_km = float(data.get("radius_km", 15))
+            if not math.isfinite(radius_km) or radius_km <= 0 or radius_km > 2000:
+                raise ValueError("radius_km must be between 0 and 2000")
+            if isinstance(data.get("checkin_interval_s", 600), bool):
+                raise ValueError("invalid checkin_interval_s")
+            interval_s = int(data.get("checkin_interval_s", 600))
+            if interval_s < 5 or interval_s > 86400:
+                raise ValueError("checkin_interval_s must be between 5 and 86400")
             if data.get("lat") not in (None, "") and data.get("lon") not in (None, ""):
-                center, place = (float(data["lat"]), float(data["lon"])), "your typed location"
+                center = (_clean_coord(data["lat"], -90.0, 90.0), _clean_coord(data["lon"], -180.0, 180.0))
+                place = "your typed location"
             elif data.get("city", "LIVE") == "LIVE":
                 with LOCK:
                     live = [d for d in STATE["devices"].values() if d["lat"] is not None and d.get("src") != "none"]
@@ -415,26 +869,83 @@ class Handler(BaseHTTPRequestHandler):
                 d = max(live, key=lambda x: x["last_seen"])
                 center, place = (d["lat"], d["lon"]), "your area"
             else:
-                city = data["city"]
-                center, place = CITIES.get(city, CITIES["Bhopal"]), f"{city} region"
+                city = str(data.get("city", "")).strip()[:48]
+                if city not in CITIES:
+                    raise ValueError("unknown city")
+                center, place = CITIES[city], f"{city} region"
         except (TypeError, ValueError) as e:
-            return self._send({"error": f"bad location: {e}"}, 400)
-        shelters, source = find_shelters(*center)  # network calls, deliberately outside LOCK
-        shelters = attach_routes(center, shelters)
+            return self._send({"error": f"bad alert input: {e}"}, 400)
+
         with LOCK:
-            STATE["alert"] = make_alert(place, data.get("type", "FLOOD"), data.get("severity", "WARNING"),
-                                        float(data.get("radius_km", 15)), int(data.get("checkin_interval_s", 600)),
+            devices_snapshot = [dict(d) for d in STATE["devices"].values()]
+        if FIREBASE_URL:
+            try:
+                fb_devs = _fb_request("devices.json")
+                if isinstance(fb_devs, dict):
+                    seen_ids = {d.get("id") for d in devices_snapshot}
+                    for dev_id, info in fb_devs.items():
+                        if isinstance(info, dict):
+                            resolved_id = info.get("id", dev_id)
+                            if resolved_id not in seen_ids:
+                                devices_snapshot.append({
+                                    "id": resolved_id,
+                                    "lat": info.get("lat"),
+                                    "lon": info.get("lon"),
+                                    "src": info.get("src", "-"),
+                                    "last_seen": info.get("last_seen", 0),
+                                })
+            except Exception:
+                pass
+
+        shelters, source = _collect_region_shelters(center, radius_km, devices_snapshot)  # network calls outside LOCK
+        with LOCK:
+            _ENRICHED_LOCS.clear()
+            STATE["alert"] = make_alert(place, atype, severity,
+                                        radius_km, interval_s,
                                         bool(data.get("forged")), center, shelters, source)
             log_event("GATEWAY", "ALERT_SENT" + (" (FORGED)" if data.get("forged") else ""),
-                      f"centre {center[0]:.5f},{center[1]:.5f}; shelters: {source}")
+                      f"shelters: {source}")
             alert_snapshot = dict(STATE["alert"]) if STATE["alert"] else None
         _fb_push_alert_async(alert_snapshot)
         self._send({"ok": True, "center": center, "shelters": len(shelters), "shelter_source": source})
 
     def do_POST(self):
         global _FB_EPOCH
-        n = int(self.headers.get("Content-Length", 0))
-        data = json.loads(self.rfile.read(n) or b"{}")
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._send({"error": "invalid Content-Length"}, 400)
+        if n < 0 or n > MAX_BODY_BYTES:
+            return self._send({"error": "request body too large"}, 413)
+        raw_body = self.rfile.read(n) if n > 0 else b"{}"
+        if len(raw_body) > MAX_BODY_BYTES:
+            return self._send({"error": "request body too large"}, 413)
+        try:
+            data = json.loads(raw_body or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+        except Exception:
+            return self._send({"error": "invalid JSON body"}, 400)
+
+        if self.path == "/api/device/poll":
+            return self._handle_device_poll(
+                data.get("device"),
+                data.get("lat"),
+                data.get("lon"),
+                data.get("battery"),
+                data.get("src", "unknown"),
+            )
+        if self.path == "/api/shelters":
+            try:
+                lat = _clean_coord(data.get("lat"), -90.0, 90.0)
+                lon = _clean_coord(data.get("lon"), -180.0, 180.0)
+                if lat is None or lon is None:
+                    raise ValueError("lat and lon required")
+            except (TypeError, ValueError) as e:
+                return self._send({"error": str(e)}, 400)
+            found, src = find_shelters(lat, lon, n=5)
+            found = attach_routes((lat, lon), found, max_n=3)
+            return self._send({"shelters": found, "source": src})
         if self.path == "/api/alert":
             return self._create_alert(data)
         alert_snapshot = None
@@ -444,16 +955,31 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/clear":
                 if STATE["alert"]:
                     aid = json.loads(STATE["alert"]["payload"].replace(',"tampered":true', ""))["alert_id"]
+                    clear_ts = int(time.time())
+                    clear_nonce = uuid.uuid4().hex[:16]
                     STATE["alert"]["status"] = "CLEARED"
-                    STATE["alert"]["clear_sig"] = sign(f"{aid}|CLEARED")
+                    STATE["alert"]["alert_id"] = aid
+                    STATE["alert"]["clear_ts"] = clear_ts
+                    STATE["alert"]["clear_nonce"] = clear_nonce
+                    STATE["alert"]["clear_sig"] = sign(f"{aid}|CLEARED|{clear_ts}|{clear_nonce}")
                     log_event("GATEWAY", "ALL_CLEAR_SENT", aid)
                 alert_snapshot = dict(STATE["alert"]) if STATE["alert"] else None
                 push_alert = True
             elif self.path == "/api/device/event":
-                apply_event(data)
+                dev = _clean_device_id(data.get("device"))
+                if not dev:
+                    return self._send({"error": "invalid device ID"}, 400)
+                if not _check_rate_limit(dev):
+                    return self._send({"error": "rate limit exceeded"}, 429)
+                try:
+                    apply_event(data, strict=True)
+                except (TypeError, ValueError) as e:
+                    return self._send({"error": str(e)}, 400)
             elif self.path == "/api/reset":
                 STATE.update({"alert": None, "devices": {}, "events": []})
                 _SEEN_FB_EVENTS.clear()
+                _ENRICHED_LOCS.clear()
+                _RATE_BUCKETS.clear()
                 _FB_EPOCH += 1
                 do_reset = True
             else:
@@ -465,14 +991,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send({"ok": True})
 
 
-def run_server(port):
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"Argo gateway + control room on http://localhost:{port}")
+def run_server(host, port):
+    _require_secret()
+    srv = ThreadingHTTPServer((host, port), Handler)
+    print(f"Argo gateway + control room listening on http://{host}:{port}")
     if FIREBASE_URL:
         print(f"Firebase RTDB sync enabled: {FIREBASE_URL}")
         threading.Thread(target=_fb_sync_loop, daemon=True).start()
     else:
-        print(f"Android emulator reaches it at http://10.0.2.2:{port}   (physical phone: use this PC's LAN IP)")
+        print("Firebase RTDB disabled (set ARGO_FIREBASE_URL in Python File/.env to enable).")
     srv.serve_forever()
 
 
@@ -492,6 +1019,7 @@ def _http(url, body=None):
 
 
 def run_device(a):
+    _require_secret()
     base, dev = a.server.rstrip("/"), a.device
     say = lambda m: print(f"[{time.strftime('%H:%M:%S')}] {dev}: {m}", flush=True)
 
@@ -499,21 +1027,27 @@ def run_device(a):
         _http(f"{base}/api/device/event", {"device": dev, "event": event, "detail": detail,
                                            "lat": a.lat, "lon": a.lon, **extra})
 
-    say(f"online at ({a.lat}, {a.lon}), battery {a.battery}%")
-    handled, state, t0, deadline, next_press, done = set(), "IDLE", 0, 0, 0, 0
+    say(f"online, battery {a.battery}%")
+    handled, seen_nonces = set(), deque(maxlen=MAX_SEEN_NONCES)
+    state, t0, deadline, next_press, done = "IDLE", 0, 0, 0, 0
     body, shelter, esc_polls = None, None, 0
     while True:
-        qs = urllib.parse.urlencode({"device": dev, "lat": a.lat, "lon": a.lon, "battery": a.battery, "src": "sim"})
-        alert = _http(f"{base}/api/device/poll?{qs}")["alert"]
+        alert = _http(
+            f"{base}/api/device/poll",
+            {"device": dev, "lat": a.lat, "lon": a.lon, "battery": a.battery, "src": "sim"},
+        )["alert"]
         now = time.time()
 
         if alert and body and alert.get("status") == "CLEARED" and state != "IDLE":
-            if verify_clear(alert):
+            clear_ts = alert.get("clear_ts")
+            clear_nonce = alert.get("clear_nonce")
+            if verify_clear(alert) and clear_ts and (now - clear_ts) <= MAX_PAST_SKEW_S and (clear_ts - now) <= MAX_FUTURE_SKEW_S and f"clear:{clear_nonce}" not in seen_nonces:
+                seen_nonces.append(f"clear:{clear_nonce}")
                 say("verified ALL-CLEAR: siren off, screen released")
                 post("ALL_CLEAR")
                 state = "IDLE"
             else:
-                say("all-clear signature INVALID, ignored")
+                say("all-clear signature or timestamp INVALID, ignored")
         elif alert and alert["status"] == "ACTIVE":
             aid = hashlib.sha1(alert["payload"].encode()).hexdigest()
             if aid not in handled:
@@ -523,8 +1057,16 @@ def run_device(a):
                     say("SIGNATURE INVALID -> alert rejected (possible spoof)")
                     post("SIGNATURE_FAIL", "HMAC mismatch, alert discarded")
                     continue
-                post("SIGNATURE_OK", "HMAC-SHA256 verified")
                 body = json.loads(alert["payload"])
+                issued_at = body.get("issued_at")
+                nonce = body.get("nonce")
+                if not issued_at or not nonce or (now - issued_at) > MAX_PAST_SKEW_S or (issued_at - now) > MAX_FUTURE_SKEW_S or nonce in seen_nonces:
+                    say("STALE OR REPLAYED ALERT -> rejected")
+                    post("STALE_ALERT", "timestamp skew or duplicate nonce")
+                    body = None
+                    continue
+                seen_nonces.append(nonce)
+                post("SIGNATURE_OK", "HMAC-SHA256 + replay check verified")
                 r = body["region"]
                 dist = haversine_km(a.lat, a.lon, *r["center"])
                 if dist > r["radius_km"]:
@@ -628,33 +1170,51 @@ function initLeaflet(){
  try{$('lmap').style.display='block';LM=L.map('lmap').setView([23.26,77.41],14);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(LM);
   LG=L.layerGroup().addTo(LM);LM.invalidateSize();return true}catch(e){LM=null;return false}}
+const hav=(a,b,c,d)=>{const p=Math.PI/180,h=Math.sin((c-a)*p/2)**2+Math.cos(a*p)*Math.cos(c*p)*Math.sin((d-b)*p/2)**2;return 12742*Math.asin(Math.sqrt(Math.min(1,h)))};
 function renderLeaflet(s,B){
- LG.clearLayers();const pts=[];
+ LG.clearLayers();const pts=[],focusPts=[];
+ const activeDevs=s.devices.filter(d=>d.lat!=null&&d.lon!=null&&(!B||hav(d.lat,d.lon,B.region.center[0],B.region.center[1])<=B.region.radius_km));
+ const nearestByIdx=new Map();
+ if(B&&B.shelters.length){
+  if(activeDevs.length){
+   activeDevs.forEach(d=>{let bestI=-1,bestD=1e9;B.shelters.forEach((h,i)=>{const dist=hav(d.lat,d.lon,h.lat,h.lon);if(dist<bestD){bestD=dist;bestI=i}});if(bestI>=0)nearestByIdx.set(bestI,{dev:d,dist:bestD})});
+  }else{nearestByIdx.set(0,{dev:null,dist:null})}
+ }
  if(B){L.circle(B.region.center,{radius:B.region.radius_km*1000,color:'#ff3b3b',weight:2,dashArray:'6 4',fillOpacity:.07}).addTo(LG);
   B.shelters.forEach((h,i)=>{
-   if(h.route&&h.route.length>1)L.polyline(h.route,{color:i==0?'#1e90ff':'#6b7785',weight:i==0?5:3,opacity:.9}).addTo(LG);
-   const info=h.route_km?` - ${h.route_km} km, ~${h.route_min} min walk`:` - ${h.distance_km??'?'} km`;
-   L.circleMarker([h.lat,h.lon],{radius:8,color:'#fff',weight:2,fillColor:'#3ddc97',fillOpacity:1}).bindTooltip(esc(h.name)+info,{permanent:i==0,direction:'right'}).addTo(LG);
-   pts.push([h.lat,h.lon])})}
+   const match=nearestByIdx.get(i),isPrimary=Boolean(match);
+   const dev=match&&match.dev;
+   const routeValid=h.route&&h.route.length>1&&(!dev||hav(dev.lat,dev.lon,h.route[0][0],h.route[0][1])<=1.5);
+   if(routeValid)L.polyline(h.route,{color:isPrimary?'#1e90ff':'#6b7785',weight:isPrimary?5:2,opacity:isPrimary?.9:.45}).addTo(LG);
+   else if(isPrimary&&dev)L.polyline([[dev.lat,dev.lon],[h.lat,h.lon]],{color:'#1e90ff',weight:4,dashArray:'8 6',opacity:.85}).addTo(LG);
+   const distLabel=(match&&match.dist!=null)?match.dist.toFixed(2)+' km from '+esc(match.dev.id):(h.distance_km??'?')+' km';
+   const info=routeValid&&h.route_km?` - ${h.route_km} km, ~${h.route_min} min walk`:` - ${distLabel}`;
+   L.circleMarker([h.lat,h.lon],{radius:isPrimary?9:7,color:'#fff',weight:2,fillColor:'#3ddc97',fillOpacity:1}).bindTooltip(esc(h.name)+info,{permanent:isPrimary,direction:'right'}).addTo(LG);
+   pts.push([h.lat,h.lon]);
+   if(isPrimary){focusPts.push([h.lat,h.lon]);if(routeValid)h.route.forEach(p=>focusPts.push(p))}})}
  s.devices.forEach(d=>{if(d.lat==null)return;
   L.circleMarker([d.lat,d.lon],{radius:10,color:'#fff',weight:2,fillColor:COL[d.status]||'#6b7785',fillOpacity:1}).bindTooltip(esc(d.id)+' '+d.status+(d.status=='ESCALATED'?' - RESCUE NEEDED':''),{permanent:true,direction:'top'}).addTo(LG);
-  pts.push([d.lat,d.lon])});
- const key=(B?B.alert_id:'-')+':'+(pts.length?1:0);
- if(pts.length&&key!==lastFit){LM.fitBounds(pts,{padding:[40,40],maxZoom:17});lastFit=key}}
+  pts.push([d.lat,d.lon]);focusPts.push([d.lat,d.lon])});
+ const fitTarget=focusPts.length?focusPts:pts;
+ const key=(B?B.alert_id:'-')+':'+(B?B.shelters.length:0)+':'+activeDevs.map(d=>d.id+'@'+d.lat.toFixed(2)+','+d.lon.toFixed(2)).join('|');
+ if(fitTarget.length&&key!==lastFit){LM.fitBounds(fitTarget,{padding:[40,40],maxZoom:17});lastFit=key}}
 function render(s){
  $('clock').textContent=new Date(s.now*1000).toLocaleTimeString();
  const A=s.alert,B=A&&A.body;
+ const dv=s.devices.find(d=>d.lat!=null&&(!B||hav(d.lat,d.lon,B.region.center[0],B.region.center[1])<=B.region.radius_km))||s.devices.find(d=>d.lat!=null);
  if(A){const bad=A.forged;
-  $('alertinfo').innerHTML=`<div class="big">${esc(B.headline)}</div><div>Status: <b>${A.status}</b> &nbsp; Signature: <b class="${bad?'bad':'ok'}">${bad?'INVALID (forged)':'valid'}</b></div><div class="t">Check-in every ${B.checkin_interval_s}s &middot; radius ${B.region.radius_km} km</div><div class="t" style="margin-top:6px">Shelters (${esc(B.shelter_source||'')}):<br>${B.shelters.map(h=>esc(h.name)+' - '+(h.distance_km??'?')+' km').join('<br>')}</div>`;
+  const shList=B.shelters.map(h=>{const dkm=dv?hav(dv.lat,dv.lon,h.lat,h.lon).toFixed(2):(h.distance_km??'?');return {h,dkm:+dkm,txt:esc(h.name)+' - '+dkm+' km'}}).sort((a,b)=>a.dkm-b.dkm).map(x=>x.txt).join('<br>');
+  $('alertinfo').innerHTML=`<div class="big">${esc(B.headline)}</div><div>Status: <b>${A.status}</b> &nbsp; Signature: <b class="${bad?'bad':'ok'}">${bad?'INVALID (forged)':'valid'}</b></div><div class="t">Check-in every ${B.checkin_interval_s}s &middot; radius ${B.region.radius_km} km</div><div class="t" style="margin-top:6px">Shelters (${esc(B.shelter_source||'')}${dv?' &middot; from '+esc(dv.id):''}):<br>${shList}</div>`;
   $('payload').textContent='sig: '+A.sig+'\n'+JSON.stringify(B,null,1)}
  else{$('alertinfo').textContent='No active alert';$('payload').textContent=''}
- const dv=s.devices.find(d=>d.lat!=null),c=B?B.region.center:(dv?[dv.lat,dv.lon]:[23.2599,77.4126]);
+ const c=B?B.region.center:(dv?[dv.lat,dv.lon]:[23.2599,77.4126]);
  const km=(la,lo)=>Math.hypot((lo-c[1])*111.32*Math.cos(c[0]*Math.PI/180),(la-c[0])*110.57);
  let maxD=B?0:5;if(B)B.shelters.forEach(h=>{maxD=Math.max(maxD,km(h.lat,h.lon))});s.devices.forEach(d=>{if(d.lat!=null)maxD=Math.max(maxD,km(d.lat,d.lon))});
  const R=Math.max(1,maxD*1.3),sc=170/R,cx=280,cy=210;
  const P=(la,lo)=>[cx+(lo-c[1])*111.32*Math.cos(c[0]*Math.PI/180)*sc,cy-(la-c[0])*110.57*sc];
  let m='';for(let i=1;i<10;i++){m+=`<line x1="${i*56}" y1="0" x2="${i*56}" y2="420" stroke="#141c24"/><line x1="0" y1="${i*42}" x2="560" y2="${i*42}" stroke="#141c24"/>`}
  if(B)m+=`<circle cx="${cx}" cy="${cy}" r="${B.region.radius_km*sc}" fill="rgba(255,59,59,.12)" stroke="#ff3b3b" stroke-dasharray="6 4"/>`;
+ if(B&&B.shelters.length){s.devices.forEach(d=>{if(d.lat==null)return;if(hav(d.lat,d.lon,B.region.center[0],B.region.center[1])>B.region.radius_km)return;let best=null,bestD=1e9;B.shelters.forEach(h=>{const x=hav(d.lat,d.lon,h.lat,h.lon);if(x<bestD){bestD=x;best=h}});if(best){const[x1,y1]=P(d.lat,d.lon),[x2,y2]=P(best.lat,best.lon);m+=`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 4"/>`}})}
  if(B)B.shelters.forEach(h=>{const[x,y]=P(h.lat,h.lon);m+=`<rect x="${x-6}" y="${y-6}" width="12" height="12" fill="#3ddc97"/><text x="${x+10}" y="${y+4}" fill="#9aa7b2" font-size="10">${esc(h.name.replace(' (demo)',''))}</text>`});
  s.devices.forEach(d=>{if(d.lat==null)return;const[x,y]=P(d.lat,d.lon),col=COL[d.status]||'#6b7785';
   m+=`<circle cx="${x}" cy="${y}" r="9" fill="${col}" class="${d.status=='ESCALATED'?'pulse':''}"/><text x="${x+13}" y="${y-8}" fill="#f2ede4" font-size="11" font-weight="700">${esc(d.id)} ${d.status=='ESCALATED'?'(RESCUE NEEDED)':''}</text>`});
@@ -662,7 +1222,7 @@ function render(s){
  if(initLeaflet()){$('lmap').style.display='block';$('map').style.display='none';$('maptitle').textContent='Live map (OpenStreetMap)';renderLeaflet(s,B)}
  else{$('maptitle').textContent='Live map (schematic, offline)'}
  $('devs').innerHTML=s.devices.map(d=>{const left=d.deadline?Math.max(0,Math.round(d.deadline-s.now))+'s':'-';
-  return `<tr><td>${esc(d.id)}</td><td><span class="pill" style="background:${COL[d.status]}">${d.status}</span></td><td>${d.battery??'-'}%</td><td>${esc(d.src||'-')}</td><td>${d.lat!=null?d.lat.toFixed(4)+', '+d.lon.toFixed(4):'-'}</td><td>${left}</td></tr>`}).join('')||'<tr><td colspan="6" class="t">No devices online</td></tr>';
+  return `<tr><td style="font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all">${esc(d.id)}</td><td><span class="pill" style="background:${COL[d.status]}">${d.status}</span></td><td>${d.battery??'-'}%</td><td>${esc(d.src||'-')}</td><td>${d.lat!=null?d.lat.toFixed(4)+', '+d.lon.toFixed(4):'-'}</td><td>${left}</td></tr>`}).join('')||'<tr><td colspan="6" class="t">No devices online</td></tr>';
  $('log').innerHTML=s.events.slice().reverse().map(e=>`<div><span class="t">${new Date(e.ts*1000).toLocaleTimeString()}</span> <b style="color:${KC(e.kind)}">${esc(e.kind)}</b> <span class="t">${esc(e.device)} ${esc(e.detail)}</span></div>`).join('')}
 async function tick(){try{render(await (await fetch('/api/state')).json())}catch(e){}}
 setInterval(tick,1000);tick();
@@ -674,11 +1234,12 @@ def main():
     ap = argparse.ArgumentParser(description="Argo Navis demo gateway, control room and reference device")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("server")
+    s.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; pass 0.0.0.0 to expose on LAN)")
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--firebase", default=FIREBASE_URL, help="Firebase RTDB URL (empty string to disable)")
     d = sub.add_parser("device")
     d.add_argument("--server", default="http://127.0.0.1:8000")
-    d.add_argument("--device", default="dev1")
+    d.add_argument("--device", default=f"sim-{uuid.uuid4().hex[:8]}")
     d.add_argument("--lat", type=float, default=23.2599)
     d.add_argument("--lon", type=float, default=77.4126)
     d.add_argument("--battery", type=int, default=40)
@@ -691,7 +1252,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "server":
         FIREBASE_URL = (a.firebase or "").strip().rstrip("/")
-        run_server(a.port)
+        run_server(a.host, a.port)
     elif a.cmd == "device":
         run_device(a)
     else:

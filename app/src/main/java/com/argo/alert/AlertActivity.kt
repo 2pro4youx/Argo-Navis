@@ -78,6 +78,10 @@ import kotlin.math.roundToInt
 
 class AlertActivity : ComponentActivity() {
 
+    companion object {
+        private const val MAX_LOCK_TASK_DURATION_MS = 30L * 60L * 1000L
+    }
+
     private var initialClearNonce: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +96,12 @@ class AlertActivity : ComponentActivity() {
         AdminReceiver.ensureLockTaskWhitelisted(this)
         enterLockTaskMode()
         SirenController.startFullAlarm(this)
+
+        // Safety cap: automatically release lock-task kiosk takeover after 30 minutes
+        lifecycleScope.launch {
+            delay(MAX_LOCK_TASK_DURATION_MS)
+            releaseLockTaskOnTimeout()
+        }
 
         lifecycleScope.launch {
             AlertStateHolder.state.collect { activeState ->
@@ -160,12 +170,7 @@ class AlertActivity : ComponentActivity() {
                     val loc = AlertStateHolder.state.value.userLocation
                     EventClient.postEventAsync(
                         event = "ESCALATED",
-                        detail = String.format(
-                            Locale.US,
-                            "missed_checkin lat=%.6f lon=%.6f",
-                            loc.lat,
-                            loc.lon,
-                        ),
+                        detail = "missed_checkin",
                         lat = loc.lat,
                         lon = loc.lon,
                     )
@@ -259,6 +264,24 @@ class AlertActivity : ComponentActivity() {
         }
     }
 
+    private fun releaseLockTaskOnTimeout() {
+        if (isFinishing || isDestroyed) return
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) {
+                stopLockTask()
+            }
+        }
+        AlertStateHolder.updateLockTaskTimedOut(true)
+        val loc = AlertStateHolder.state.value.userLocation
+        EventClient.postEventAsync(
+            event = "LOCK_TASK_TIMEOUT",
+            detail = "lock-task released after 30m safety cap",
+            lat = loc.lat,
+            lon = loc.lon,
+        )
+    }
+
     private fun teardownAndFinish() {
         if (isFinishing || isDestroyed) return
         SirenController.stopAll()
@@ -309,6 +332,7 @@ private fun AlertFlowRoot(
             alert = alert,
             userLocation = userLocation,
             reservePowerActive = reservePowerActive,
+            onEmergencyDial = onEmergencyDial,
             onCheckIn = onCheckIn,
             onLowTimerWarning = onLowTimerWarning,
             onEscalated = onEscalated,
@@ -389,16 +413,23 @@ private fun EmergencyTakeoverScreen(
             SlideToEvacuateControl(
                 onSlideComplete = onConfirmed,
             )
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(
-                text = "Emergency call 112",
-                color = Color.White.copy(alpha = 0.85f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
+            Spacer(modifier = Modifier.height(16.dp))
+            Box(
                 modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0x99000000))
+                    .border(1.5.dp, Color.White, RoundedCornerShape(8.dp))
                     .clickable(onClick = onEmergencyDial)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            )
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "CALL 112 (SOS)",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.sp,
+                )
+            }
         }
     }
 }
@@ -522,6 +553,7 @@ private fun EvacuationGuidanceScreen(
     alert: AlertPayload,
     userLocation: GeoPoint,
     reservePowerActive: Boolean,
+    onEmergencyDial: () -> Unit,
     onCheckIn: (intervalS: Int) -> Unit,
     onLowTimerWarning: () -> Unit,
     onEscalated: () -> Unit,
@@ -567,6 +599,24 @@ private fun EvacuationGuidanceScreen(
                     region = alert.region,
                     modifier = Modifier.fillMaxSize(),
                 )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 16.dp, end = 14.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xE6DC2626))
+                        .border(1.5.dp, Color.White, RoundedCornerShape(8.dp))
+                        .clickable(onClick = onEmergencyDial)
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                ) {
+                    Text(
+                        text = "CALL 112",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.8.sp,
+                    )
+                }
             }
 
             // Hairline separator

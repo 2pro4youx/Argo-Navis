@@ -16,7 +16,10 @@ import androidx.core.app.NotificationCompat
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
+import kotlin.random.Random
 
 class AlertService : Service() {
 
@@ -27,7 +30,8 @@ class AlertService : Service() {
         private const val ALARM_CHANNEL_ID = "argo_alarm"
         private const val MONITOR_NOTIFICATION_ID = 1001
         const val ALARM_NOTIFICATION_ID = 1002
-        private const val POLL_INTERVAL_SECONDS = 2L
+        private const val BASE_POLL_INTERVAL_MS = 2_000L
+        private const val MAX_BACKOFF_INTERVAL_MS = 30_000L
 
         const val ACTION_START = "com.argo.alert.ACTION_START"
         const val ACTION_POLL_NOW = "com.argo.alert.ACTION_POLL_NOW"
@@ -58,6 +62,8 @@ class AlertService : Service() {
 
     private lateinit var telemetry: DeviceTelemetry
     private var scheduler: ScheduledExecutorService? = null
+    private var nextPollFuture: ScheduledFuture<*>? = null
+    private var consecutiveFailures = 0
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val seenPayloads = mutableSetOf<String>()
@@ -99,6 +105,8 @@ class AlertService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        nextPollFuture?.cancel(true)
+        nextPollFuture = null
         scheduler?.shutdownNow()
         scheduler = null
         telemetry.stopLocationUpdates()
@@ -167,15 +175,22 @@ class AlertService : Service() {
         scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "argo-poll-loop").apply { isDaemon = true }
         }
-        scheduler?.scheduleWithFixedDelay(
-            { pollOnce() },
-            0L,
-            POLL_INTERVAL_SECONDS,
-            TimeUnit.SECONDS,
-        )
+        consecutiveFailures = 0
+        scheduleNextPoll(0L)
+    }
+
+    private fun scheduleNextPoll(delayMs: Long) {
+        val exec = scheduler ?: return
+        if (exec.isShutdown) return
+        nextPollFuture?.cancel(false)
+        nextPollFuture = runCatching {
+            exec.schedule({ pollOnceAndReschedule() }, delayMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
     }
 
     private fun restartPollingLoop() {
+        nextPollFuture?.cancel(true)
+        nextPollFuture = null
         scheduler?.shutdownNow()
         scheduler = null
         startPollingLoop()
@@ -186,7 +201,12 @@ class AlertService : Service() {
         if (exec == null || exec.isShutdown) {
             startPollingLoop()
         } else {
-            runCatching { exec.execute { pollOnce() } }
+            runCatching {
+                exec.execute {
+                    consecutiveFailures = 0
+                    scheduleNextPoll(0L)
+                }
+            }
         }
     }
 
@@ -197,32 +217,52 @@ class AlertService : Service() {
         AlertStateHolder.updateBattery(batteryPct)
     }
 
-    private fun pollOnce() {
+    private fun pollOnceAndReschedule() {
+        var success = false
         try {
-            val location = telemetry.getCurrentLocation()
-            val batteryPct = telemetry.getBatteryPercentage()
-            val source = telemetry.locationSource()
-            AlertStateHolder.updateLocation(location, source)
-            AlertStateHolder.updateBattery(batteryPct)
-
-            val responses = EventClient.pollAll(location.lat, location.lon, batteryPct, source)
-            for (response in responses) {
-                when (response.status) {
-                    "ACTIVE" -> handleActivePoll(response, location, batteryPct)
-                    "CLEARED" -> handleClearedPoll(response, location)
-                }
-            }
-            val currentActive = activeAlertId ?: AlertStateHolder.state.value.alert?.alertId
-            if (currentActive != null &&
-                responses.isNotEmpty() &&
-                responses.none { it.status == "ACTIVE" } &&
-                responses.any { it.status == "NONE" }
-            ) {
-                clearActiveAlert(currentActive, location)
-            }
+            success = pollOnce()
         } catch (e: Exception) {
-            Log.e(TAG, "Error in poll loop: ${e.message}", e)
+            if (BuildConfig.DEBUG) Log.e(TAG, "Error in poll loop: ${e.javaClass.simpleName}")
         }
+
+        val delayMs = if (success) {
+            consecutiveFailures = 0
+            BASE_POLL_INTERVAL_MS + Random.nextLong(0L, 350L)
+        } else {
+            consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(4)
+            val expMs = min(MAX_BACKOFF_INTERVAL_MS, BASE_POLL_INTERVAL_MS shl consecutiveFailures)
+            val jitterMs = Random.nextLong(0L, 500L)
+            (expMs + jitterMs).coerceAtMost(MAX_BACKOFF_INTERVAL_MS + 500L)
+        }
+        scheduleNextPoll(delayMs)
+    }
+
+    private fun pollOnce(): Boolean {
+        val location = telemetry.getCurrentLocation()
+        val batteryPct = telemetry.getBatteryPercentage()
+        val source = telemetry.locationSource()
+        AlertStateHolder.updateLocation(location, source)
+        AlertStateHolder.updateBattery(batteryPct)
+        if (AlertStateHolder.state.value.alert != null) {
+            LocalShelterResolver.resolveIfNeeded(AlertStateHolder.state.value)
+        }
+
+        val responses = EventClient.pollAll(location.lat, location.lon, batteryPct, source)
+        for (response in responses) {
+            when (response.status) {
+                "ACTIVE" -> handleActivePoll(response, location, batteryPct)
+                "CLEARED" -> handleClearedPoll(response, location)
+            }
+        }
+        val currentActive = activeAlertId ?: AlertStateHolder.state.value.alert?.alertId
+        if (currentActive != null &&
+            responses.isNotEmpty() &&
+            responses.none { it.status == "ACTIVE" } &&
+            responses.any { it.status == "NONE" }
+        ) {
+            clearActiveAlert(currentActive, location)
+        }
+        return responses.isNotEmpty()
     }
 
     private fun handleActivePoll(
@@ -234,21 +274,34 @@ class AlertService : Service() {
         if (seenPayloads.contains(rawPayload)) return
         seenPayloads.add(rawPayload)
 
-        // Step 1: ALERT_RECEIVED
-        EventClient.postEventSync(
-            event = "ALERT_RECEIVED",
-            detail = "bytes=${rawPayload.length}",
-            lat = location.lat,
-            lon = location.lon,
-        )
+        val candidateAlertId = response.alertId ?: runCatching {
+            org.json.JSONObject(rawPayload).optString("alert_id", "")
+        }.getOrNull()
+        val isSilentRefresh = candidateAlertId != null && candidateAlertId == activeAlertId
 
-        // Step 2: Verify HMAC-SHA256 (constant-time hex compare)
+        // Step 1: ALERT_RECEIVED
+        if (!isSilentRefresh) {
+            EventClient.postEventSync(
+                event = "ALERT_RECEIVED",
+                detail = "bytes=${rawPayload.length}",
+                lat = location.lat,
+                lon = location.lon,
+            )
+        }
+
+        // Step 2: Verify HMAC-SHA256 (constant-time comparison via MessageDigest.isEqual)
         val sigOk = CryptoAndGeo.verifyHmacSha256(
             message = rawPayload,
             providedHex = response.signature,
             secret = CryptoAndGeo.SHARED_SECRET,
         )
         if (!sigOk) {
+            val diag = if (CryptoAndGeo.SHARED_SECRET.isBlank()) {
+                "SIGNATURE_FAIL: Missing ARGO_HMAC_SECRET build config"
+            } else {
+                "SIGNATURE_FAIL: Alert signature rejected (HMAC mismatch)"
+            }
+            AlertStateHolder.updateSecurityDiagnostic(diag)
             EventClient.postEventSync(
                 event = "SIGNATURE_FAIL",
                 detail = "HMAC-SHA256 verification failed",
@@ -257,19 +310,60 @@ class AlertService : Service() {
             )
             return
         }
-        EventClient.postEventSync(
-            event = "SIGNATURE_OK",
-            detail = "HMAC-SHA256 verified",
-            lat = location.lat,
-            lon = location.lon,
-        )
 
         val alert = try {
             AlertJsonParser.parseAlertPayload(rawPayload)
         } catch (e: Exception) {
-            Log.e(TAG, "Invalid alert JSON: ${e.message}", e)
+            if (BuildConfig.DEBUG) Log.e(TAG, "Invalid alert JSON: ${e.javaClass.simpleName}")
             return
         }
+
+        // Step 2b: Replay protection (timestamp skew -120s..+60s + 100-entry nonce cache)
+        val replayResult = CryptoAndGeo.validateTimestampAndNonce(
+            issuedAtSec = alert.issuedAt,
+            nonce = alert.nonce,
+            recordNonce = true,
+        )
+        if (replayResult.status != ReplayCheckStatus.VALID) {
+            val diag = when (replayResult.status) {
+                ReplayCheckStatus.MISSING_TIMESTAMP ->
+                    "STALE_ALERT: Missing issued_at timestamp"
+                ReplayCheckStatus.STALE_TIMESTAMP ->
+                    "STALE_ALERT: Alert is ${replayResult.skewSeconds}s old (>120s); check device UTC clock"
+                ReplayCheckStatus.FUTURE_TIMESTAMP ->
+                    "STALE_ALERT: Alert timestamp is ${-replayResult.skewSeconds}s in future (>60s); check device UTC clock"
+                ReplayCheckStatus.MISSING_NONCE ->
+                    "SIGNATURE_FAIL: Missing replay protection nonce"
+                ReplayCheckStatus.REPLAYED_NONCE ->
+                    "STALE_ALERT: Duplicate alert nonce rejected (replay protection)"
+                ReplayCheckStatus.VALID -> ""
+            }
+            AlertStateHolder.updateSecurityDiagnostic(diag)
+            val eventKind = if (replayResult.status == ReplayCheckStatus.MISSING_NONCE) {
+                "SIGNATURE_FAIL"
+            } else {
+                "STALE_ALERT"
+            }
+            EventClient.postEventSync(
+                event = eventKind,
+                detail = diag.take(128),
+                lat = location.lat,
+                lon = location.lon,
+            )
+            return
+        }
+
+        AlertStateHolder.updateSecurityDiagnostic(null)
+
+        if (!isSilentRefresh) {
+            EventClient.postEventSync(
+                event = "SIGNATURE_OK",
+                detail = "HMAC-SHA256 + replay check verified",
+                lat = location.lat,
+                lon = location.lon,
+            )
+        }
+
         if (clearedAlertIds.contains(alert.alertId)) {
             return
         }
@@ -282,17 +376,24 @@ class AlertService : Service() {
             alert.region.center.lon,
         )
         if (distanceKm > alert.region.radiusKm) {
-            EventClient.postEventSync(
-                event = "OUT_OF_REGION",
-                detail = String.format(
-                    Locale.US,
-                    "distance_km=%.2f radius_km=%.2f",
-                    distanceKm,
-                    alert.region.radiusKm,
-                ),
-                lat = location.lat,
-                lon = location.lon,
-            )
+            if (!isSilentRefresh) {
+                EventClient.postEventSync(
+                    event = "OUT_OF_REGION",
+                    detail = String.format(
+                        Locale.US,
+                        "distance_km=%.2f radius_km=%.2f",
+                        distanceKm,
+                        alert.region.radiusKm,
+                    ),
+                    lat = location.lat,
+                    lon = location.lon,
+                )
+            }
+            return
+        }
+        if (isSilentRefresh) {
+            AlertStateHolder.updateAlertPayload(alert)
+            LocalShelterResolver.resolveIfNeeded(AlertStateHolder.state.value)
             return
         }
         EventClient.postEventSync(
@@ -326,33 +427,74 @@ class AlertService : Service() {
             location = location,
             batteryPct = batteryPct,
         )
+        LocalShelterResolver.resolveIfNeeded(AlertStateHolder.state.value)
         acquireTemporaryWakeLock()
         SirenController.startFullAlarm(applicationContext)
         launchEmergencyUi(alert)
 
         EventClient.postEventSync(
             event = "SIREN_ON",
-            detail = alert.headline,
+            detail = alert.headline.take(128),
             lat = location.lat,
             lon = location.lon,
         )
     }
 
     private fun handleClearedPoll(response: PollResponse, location: GeoPoint) {
-        // Only process CLEARED once while an alert is actually active
         val currentActive = activeAlertId ?: AlertStateHolder.state.value.alert?.alertId ?: return
         val targetAlertId = response.alertId ?: currentActive
-        val expectedMessage = "$targetAlertId|CLEARED"
+        val clearTs = response.clearTs
+        val clearNonce = response.clearNonce
+
+        if (clearTs == null || clearNonce.isNullOrBlank()) {
+            val diag = "STALE_ALERT: All-clear token missing timestamp or nonce"
+            AlertStateHolder.updateSecurityDiagnostic(diag)
+            EventClient.postEventSync(
+                event = "STALE_ALERT",
+                detail = diag,
+                lat = location.lat,
+                lon = location.lon,
+            )
+            return
+        }
+
+        val expectedMessage = "$targetAlertId|CLEARED|$clearTs|$clearNonce"
         val validClear = CryptoAndGeo.verifyHmacSha256(
             message = expectedMessage,
             providedHex = response.clearSig,
             secret = CryptoAndGeo.SHARED_SECRET,
         )
         if (!validClear) {
-            Log.w(TAG, "Ignoring CLEARED response with invalid clear_sig")
+            if (BuildConfig.DEBUG) Log.w(TAG, "Ignoring CLEARED response with invalid clear_sig")
+            val diag = "SIGNATURE_FAIL: All-clear signature rejected"
+            AlertStateHolder.updateSecurityDiagnostic(diag)
+            EventClient.postEventSync(
+                event = "SIGNATURE_FAIL",
+                detail = diag,
+                lat = location.lat,
+                lon = location.lon,
+            )
             return
         }
 
+        val replayResult = CryptoAndGeo.validateTimestampAndNonce(
+            issuedAtSec = clearTs,
+            nonce = "clear:$clearNonce",
+            recordNonce = true,
+        )
+        if (replayResult.status != ReplayCheckStatus.VALID) {
+            val diag = "STALE_ALERT: All-clear timestamp skew (${replayResult.skewSeconds}s) or replay detected"
+            AlertStateHolder.updateSecurityDiagnostic(diag)
+            EventClient.postEventSync(
+                event = "STALE_ALERT",
+                detail = diag.take(128),
+                lat = location.lat,
+                lon = location.lon,
+            )
+            return
+        }
+
+        AlertStateHolder.updateSecurityDiagnostic(null)
         clearActiveAlert(targetAlertId, location)
     }
 
@@ -387,8 +529,7 @@ class AlertService : Service() {
         runCatching {
             startActivity(activityIntent)
         }.onFailure { err ->
-            Log.w(TAG, "Direct startActivity blocked; relying on fullScreenIntent: ${err.message}")
-            // Full-screen-intent notification fallback (required for background launches on Android 10+)
+            if (BuildConfig.DEBUG) Log.w(TAG, "Direct startActivity blocked: ${err.javaClass.simpleName}")
             val fullScreenPendingIntent = PendingIntent.getActivity(
                 this,
                 ALARM_NOTIFICATION_ID,

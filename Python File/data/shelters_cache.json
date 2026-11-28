@@ -72,5 +72,42 @@
    "kind": "Place of Worship",
    "distance_km": 1.58
   }
+ ],
+ "23.260,77.413": [
+  {
+   "name": "Khan Shakir ali khan aspataal, gas (Hospital)",
+   "lat": 23.26172,
+   "lon": 77.41045,
+   "kind": "Hospital",
+   "distance_km": 0.3
+  },
+  {
+   "name": "Bethlehem Church (Place of Worship)",
+   "lat": 23.25703,
+   "lon": 77.41637,
+   "kind": "Place of Worship",
+   "distance_km": 0.5
+  },
+  {
+   "name": "Saidia School (School)",
+   "lat": 23.25729,
+   "lon": 77.40792,
+   "kind": "School",
+   "distance_km": 0.56
+  },
+  {
+   "name": "Superintendent Office Sultania Zan (Hospital)",
+   "lat": 23.25527,
+   "lon": 77.40813,
+   "kind": "Hospital",
+   "distance_km": 0.69
+  },
+  {
+   "name": "Masjid Ashbagh (Place of Worship)",
+   "lat": 23.25633,
+   "lon": 77.41908,
+   "kind": "Place of Worship",
+   "distance_km": 0.77
+  }
  ]
 }

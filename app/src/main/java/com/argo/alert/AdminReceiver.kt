@@ -22,7 +22,7 @@ class AdminReceiver : DeviceAdminReceiver() {
                 runCatching {
                     dpm.setLockTaskPackages(admin, arrayOf(context.packageName))
                 }.onFailure { err ->
-                    Log.w(TAG, "Failed to whitelist lock task package: ${err.message}")
+                    if (BuildConfig.DEBUG) Log.w(TAG, "Failed to whitelist lock task package: ${err.javaClass.simpleName}")
                 }
             }
         }

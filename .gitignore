@@ -1,17 +1,31 @@
 *.iml
 .gradle
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+local.properties
+.idea/
+*.jks
+*.keystore
+debug.keystore.base64
 .DS_Store
 /build
 /captures
 .externalNativeBuild
 .cxx
-local.properties
-
 .vs/
+
+# Secrets & Firebase config files
+.env
+**/.env
+Python File/.env
+!.env.example
+!**/.env.example
+firebase-applet-config.json
+google-services.json
+**/google-services.json
+*service-account*.json
+*service_account*.json
+firebase-adminsdk-*.json
+
+# Python cache
+__pycache__/
+*.py[cod]

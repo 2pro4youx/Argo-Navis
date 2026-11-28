@@ -24,6 +24,8 @@ data class Shelter(
 
 data class AlertPayload(
     val alertId: String,
+    val issuedAt: Long?,
+    val nonce: String?,
     val type: String,
     val severity: String,
     val headline: String,
@@ -40,6 +42,8 @@ data class PollResponse(
     val signature: String?,
     val alertId: String?,
     val clearSig: String?,
+    val clearTs: Long? = null,
+    val clearNonce: String? = null,
 )
 
 enum class TransportMode(val label: String, val storageKey: String) {
@@ -56,8 +60,8 @@ enum class TransportMode(val label: String, val storageKey: String) {
 object AlertJsonParser {
 
     /**
-     * Parses both argo_sim.py wrapped responses:
-     *   {"alert": {"payload": "...", "sig": "...", "status": "ACTIVE"|"CLEARED", "clear_sig": "..."}, "server_time": ...}
+     * Parses both gateway-wrapped responses:
+     *   {"alert": {"payload": "...", "sig": "...", "status": "ACTIVE"|"CLEARED", "clear_sig": "...", "clear_ts": ..., "clear_nonce": "..."}, "server_time": ...}
      * and unwrapped top-level responses.
      */
     fun parsePollResponse(rawJson: String): PollResponse {
@@ -95,7 +99,6 @@ object AlertJsonParser {
             alertObj.optString("signature", "")
         }.ifBlank { null }
 
-        // argo_sim.py stores alert_id inside payload JSON (even when status == CLEARED)
         var alertId = alertObj.optString("alert_id", "").ifBlank { null }
         if (alertId == null && payloadRaw != null) {
             alertId = runCatching {
@@ -104,6 +107,12 @@ object AlertJsonParser {
         }
 
         val clearSig = alertObj.optString("clear_sig", "").ifBlank { null }
+        val clearTs = if (alertObj.has("clear_ts") && !alertObj.isNull("clear_ts")) {
+            alertObj.optLong("clear_ts", 0L).takeIf { it > 0L }
+        } else {
+            null
+        }
+        val clearNonce = alertObj.optString("clear_nonce", "").ifBlank { null }
 
         return PollResponse(
             status = status,
@@ -111,6 +120,8 @@ object AlertJsonParser {
             signature = signature,
             alertId = alertId,
             clearSig = clearSig,
+            clearTs = clearTs,
+            clearNonce = clearNonce,
         )
     }
 
@@ -118,6 +129,12 @@ object AlertJsonParser {
         val obj = JSONObject(rawPayload)
 
         val alertId = obj.optString("alert_id", obj.optString("id", "unknown"))
+        val issuedAt = if (obj.has("issued_at") && !obj.isNull("issued_at")) {
+            obj.optLong("issued_at", 0L).takeIf { it > 0L }
+        } else {
+            null
+        }
+        val nonce = obj.optString("nonce", "").ifBlank { null }
         val type = obj.optString("type", obj.optString("disaster_type", "EMERGENCY"))
         val severity = obj.optString("severity", "EXTREME")
         val headline = obj.optString("headline", "Immediate evacuation ordered")
@@ -125,12 +142,10 @@ object AlertJsonParser {
         val regionObj = obj.getJSONObject("region")
         val centerRaw = regionObj.get("center")
         val centerPoint = when (centerRaw) {
-            // argo_sim.py format: "center": [lat, lon]
             is JSONArray -> GeoPoint(
                 lat = centerRaw.getDouble(0),
                 lon = centerRaw.getDouble(1),
             )
-            // Object format: "center": {"lat": ..., "lon": ...}
             is JSONObject -> GeoPoint(
                 lat = centerRaw.getDouble("lat"),
                 lon = centerRaw.getDouble("lon"),
@@ -185,6 +200,8 @@ object AlertJsonParser {
 
         return AlertPayload(
             alertId = alertId,
+            issuedAt = issuedAt,
+            nonce = nonce,
             type = type,
             severity = severity,
             headline = headline,

@@ -1,0 +1,161 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "alert": {
+      ".read": "auth != null",
+      ".write": false
+    },
+
+    "devices": {
+      ".read": false,
+      ".write": false,
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        ".validate": "newData.hasChildren(['id', 'lat', 'lon', 'battery', 'src', 'last_seen'])",
+        "id": {
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 64 && newData.val().matches(/^[A-Za-z0-9_-]+$/)"
+        },
+        "model": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "lat": {
+          ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+        },
+        "lon": {
+          ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+        },
+        "battery": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
+        },
+        "src": {
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 24"
+        },
+        "last_seen": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+
+    "events": {
+      ".read": false,
+      ".write": false,
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        "$eventId": {
+          ".write": "auth != null && auth.uid === $uid && !data.exists()",
+          ".validate": "newData.hasChildren(['device', 'event', 'detail', 'lat', 'lon', 'ts'])",
+          "device": {
+            ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 64 && newData.val().matches(/^[A-Za-z0-9_-]+$/)"
+          },
+          "event": {
+            ".validate": "newData.isString() && newData.val().matches(/^(ALERT_RECEIVED|SIGNATURE_OK|SIGNATURE_FAIL|STALE_ALERT|OUT_OF_REGION|IN_REGION|RESERVE_POWER_ACTIVE|SIREN_ON|SLIDER_CONFIRMED|NEAREST_SHELTER|CHECKIN|ESCALATED|ALL_CLEAR|LOCK_TASK_TIMEOUT)$/)"
+          },
+          "detail": {
+            ".validate": "newData.isString() && newData.val().length <= 256"
+          },
+          "lat": {
+            ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+          },
+          "lon": {
+            ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+          },
+          "interval_s": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 86400"
+          },
+          "ts": {
+            ".validate": "newData.isNumber() && newData.val() >= 0"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
+    },
+
+    "channels": {
+      ".read": false,
+      ".write": false,
+      "$channelId": {
+        ".validate": "$channelId.matches(/^[A-Za-z0-9_-]{3,48}$/)",
+        "alert": {
+          ".read": "auth != null",
+          ".write": false
+        },
+        "devices": {
+          ".read": false,
+          ".write": false,
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid",
+            ".write": "auth != null && auth.uid === $uid",
+            ".validate": "newData.hasChildren(['id', 'lat', 'lon', 'battery', 'src', 'last_seen'])",
+            "id": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 64 && newData.val().matches(/^[A-Za-z0-9_-]+$/)"
+            },
+            "model": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "lat": {
+              ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+            },
+            "lon": {
+              ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+            },
+            "battery": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
+            },
+            "src": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 24"
+            },
+            "last_seen": {
+              ".validate": "newData.isNumber() && newData.val() >= 0"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "events": {
+          ".read": false,
+          ".write": false,
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid",
+            "$eventId": {
+              ".write": "auth != null && auth.uid === $uid && !data.exists()",
+              ".validate": "newData.hasChildren(['device', 'event', 'detail', 'lat', 'lon', 'ts'])",
+              "device": {
+                ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 64 && newData.val().matches(/^[A-Za-z0-9_-]+$/)"
+              },
+              "event": {
+                ".validate": "newData.isString() && newData.val().matches(/^(ALERT_RECEIVED|SIGNATURE_OK|SIGNATURE_FAIL|STALE_ALERT|OUT_OF_REGION|IN_REGION|RESERVE_POWER_ACTIVE|SIREN_ON|SLIDER_CONFIRMED|NEAREST_SHELTER|CHECKIN|ESCALATED|ALL_CLEAR|LOCK_TASK_TIMEOUT)$/)"
+              },
+              "detail": {
+                ".validate": "newData.isString() && newData.val().length <= 256"
+              },
+              "lat": {
+                ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+              },
+              "lon": {
+                ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+              },
+              "interval_s": {
+                ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 86400"
+              },
+              "ts": {
+                ".validate": "newData.isNumber() && newData.val() >= 0"
+              },
+              "$other": {
+                ".validate": false
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
