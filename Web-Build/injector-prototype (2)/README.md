@@ -26,7 +26,7 @@
 [![Security](https://img.shields.io/badge/Crypto-HMAC--SHA256-FF3B30?style=for-the-badge&logo=lock&logoColor=white)](#-cryptographic-verification-pipeline)
 [![Dependencies](https://img.shields.io/badge/3P_SDKs-Zero_(Pure_Android)-0F172A?style=for-the-badge)](#%EF%B8%8F-architecture--source-map)
 
-[📌 Overview](#-overview) • [⚡ Core Capabilities](#-core-capabilities) • [🔐 Verification Pipeline](#-cryptographic-verification-pipeline) • [🔄 Evacuation State Machine](#-evacuation-state-machine) • [🏗️ Architecture](#%EF%B8%8F-architecture--source-map) • [🚀 Getting Started](#-getting-started) • [📡 Wire Contract](#-backend-wire-contract)
+[📌 Overview](#-overview) • [🚀 Release Update](#-release-update--ui-upgrades-firebase-auth--security-infrastructure) • [⚡ Core Capabilities](#-core-capabilities) • [🔐 Verification Pipeline](#-cryptographic-verification-pipeline) • [🔄 Evacuation State Machine](#-evacuation-state-machine) • [🏗️ Architecture](#%EF%B8%8F-architecture--source-map) • [🚀 Getting Started](#-getting-started) • [📡 Wire Contract](#-backend-wire-contract) • [🛡️ Security Infrastructure](#%EF%B8%8F-security-infrastructure)
 
 </div>  
 
@@ -44,21 +44,26 @@ When a cryptographically signed, geofenced disaster alert arrives, the app:
 
 ---
 
-## 🚀 Release Update — Wireless Firebase Sync & Stability Fixes
+## 🚀 Release Update — UI Upgrades, Firebase Auth & Security Infrastructure
 
-### ✨ What's New
-- ☁️ **Zero-IP Wireless Sync (Firebase RTDB):** Added Firebase Realtime Database integration so the Android app and PC control room (`ArgoNavisSimulation.py`) communicate over any Wi-Fi or mobile data network—no LAN IP addresses or USB `adb reverse` setup required.
-- 📱 **One-Tap Firebase Preset:** Added a **Firebase (Default)** quick-select button in the Android app alongside **USB 127.0.0.1** and **Emu 10.0.2.2** for instant switching.
-- 🔄 **Live Gateway Sync:** `ArgoNavisSimulation.py` now automatically pushes active alerts and all-clear signals to Firebase RTDB while syncing live device GPS, battery telemetry, and firmware events (`--firebase` flag, enabled by default).
-- 🛡️ **Direct Boot Compatible:** Uses lightweight HTTPS REST calls in `EventClient.kt`, keeping background alert polling functional even before device unlock.
+### ✨ UI Changes, Upgrades & Firebase Update
+- 🚨 **High-Contrast SOS Control:** Replaced the plain text `"Emergency call 112"` link in `AlertActivity.kt` with a bordered, high-visibility **`CALL 112 (SOS)`** action button across both Screen 1 (Takeover) and Screen 2 (Evacuation Guidance).
+- ⚠️ **Security Diagnostic Banner:** Added an **Alert Verification Warning** (`securityDiagnostic`) status row in `MainActivity.kt` (`BootstrapScreen`) to surface HMAC, replay, or missing-secret diagnostics directly on-device.
+- 🧭 **Offline Shelter Resolution:** Added `LocalShelterResolver.kt` to resolve nearby evacuation shelters locally even before or alongside gateway updates.
+- 🔐 **Firebase Anonymous Auth & UID-Scoped Sync:** Upgraded `EventClient.kt` to authenticate via Firebase Anonymous Auth (`ensureFirebaseAuth()`) and route device telemetry and events under UID-scoped paths (`/devices/$uid`, `/events/$uid`), with automatic token refresh on `401`/`403` and `BuildConfig.DEBUG` gating for local HTTP presets (`USB 127.0.0.1` / `Emu 10.0.2.2`).
+- ⏱️ **Jittered Exponential Backoff:** Replaced fixed 2-second polling in `AlertService.kt` with jittered exponential backoff (`2s` up to `30s`) on gateway failures, plus immediate reset on manual poll.
 
-### 🐛 Bug Fixes
+### 🧩 Android UI Fixture & Lifecycle Updates
+- 🗺️ **Split-Pane Map Clipping Fix:** Updated Screen 2 in `AlertActivity.kt` to use `weight(0.60f)` / `weight(0.40f)` with `clipToBounds()` and solid panel background (`0xFF090B0E`), and enabled `clipChildren`, `clipToPadding`, and `clipToOutline` on `osmdroid` `MapView` in `StreetMap.kt` so map tiles never overlap the protocol/check-in panel.
+- 🧹 **Clean Takeover Teardown:** Added `AlertService.cancelAlarmNotification(this)` on `AlertActivity` launch, reactive `AlertStateHolder.state` collection + `onResume()` verification, and `finishAndRemoveTask()` so `ALL_CLEAR` cleanly dismisses the takeover activity and removes it from Recents.
+- ⏳ **30-Minute Lock-Task Safety Cap:** Added `MAX_LOCK_TASK_DURATION_MS` (`30m`) in `AlertActivity.kt` to automatically release kiosk `LockTask` mode (`LOCK_TASK_TIMEOUT`) if an alert remains un-cleared.
+
+### 🐛 Stability & Build Fixes
 - 🔧 **Fixed Android Studio APK / Test Build Failure:** Resolved a `compose-bom` version conflict (`2026.02.01` vs `2024.09.03`) between `gradle/libs.versions.toml` and `app/build.gradle.kts` that caused `:app:assembleDebugAndroidTest` tasks to fail.
-- 🔒 **Fixed Control Room Deadlock:** Replaced non-reentrant `threading.Lock()` with `threading.RLock()` and moved Firebase sync calls outside the lock in `ArgoNavisSimulation.py`, fixing unresponsive **Send all-clear** and **Reset demo** buttons.
-- 📡 **Fixed Intermittent Missing Devices & Reset Race:** Added epoch/reset guards to the Firebase sync loop so devices stay consistently visible without restarting the Python server, and stale polls no longer repopulate cleared state after **Reset demo**.
+- 🔒 **Fixed Control Room Deadlock & Reset Race:** Replaced non-reentrant `threading.Lock()` with `threading.RLock()` and added epoch/reset guards in `ArgoNavisSimulation.py`.
 
 ### ⚡ Quick Start
-1. Install the updated `app-debug.apk` on your Android device (uses **Firebase (Default)** out of the box).
+1. Configure `Python File/.env` (see `Python File/.env.example`) or `local.properties` with `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, and `FIREBASE_API_KEY`, then build/install `app-debug.apk`.
 2. Start the PC control room:
    ```bash
    python "Python File/ArgoNavisSimulation.py" server --port 8000
@@ -288,10 +293,15 @@ Content-Type: application/json
 
 ---
 
-## 🛡️ Security Notes
+## 🛡️ Security Infrastructure
 
-- 🔑 **Demo Key Warning**: `CryptoAndGeo.SHARED_SECRET` (`argo-demo-shared-secret`) is strictly for local simulator testing. Production OEM builds should use asymmetric signatures backed by Android Keystore / hardware-protected trust anchors.
-- 🌐 **Transport Security**: `network_security_config.xml` explicitly scopes cleartext HTTP exclusively to `10.0.2.2`; production deployments must enforce TLS (`https://`).
+The Android application and companion backend now enforce a hardened, fail-closed security architecture:
+
+- 🔑 **Build-Time Secret Injection:** Removed hardcoded `SHARED_SECRET` and `firebase-applet-config.json`. `app/build.gradle.kts` injects `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` into `BuildConfig` from `Python File/.env`, `gradle.properties`, or `local.properties`. `CryptoAndGeo.verifyHmacSha256()` fails closed if the secret is blank.
+- ⏳ **HMAC-First Verification & Replay Protection:** Constant-time HMAC-SHA256 verification (`MessageDigest.isEqual`) runs before device-side signature/telemetry/geofence processing. `CryptoAndGeo.validateTimestampAndNonce()` enforces a `-120s..+60s` UTC skew window and a bounded 100-entry seen-nonce cache on both `ACTIVE` alerts and `CLEARED` tokens (`$alertId|CLEARED|$clearTs|$clearNonce`), emitting `STALE_ALERT` on stale or replayed payloads.
+- 🔥 **Firebase Anonymous Auth & UID-Scoped Rules:** `EventClient.kt` authenticates with Firebase Anonymous Auth; `database.rules.json` and `firestore.rules` restrict `/devices/$uid` and `/events/$uid` reads/writes to `auth != null && auth.uid === $uid` while keeping alert nodes read-only to devices.
+- 🌐 **TLS Enforcement & URL Allowlisting:** `app/src/main/res/xml/network_security_config.xml` sets `cleartextTrafficPermitted="false"` for release builds (`app/src/debug/res/xml/network_security_config.xml` scopes debug cleartext to `10.0.2.2` / `127.0.0.1`), and `EventClient.isAllowedServerUrl()` blocks non-allowlisted or non-HTTPS URLs in release.
+- 🕵️ **Privacy & Release Hardening:** Replaced `Settings.Secure.ANDROID_ID` with app-scoped random device IDs (`ar-<model>-<hex>`), bounded/redacted event `detail` strings, gated debug logs behind `BuildConfig.DEBUG`, enabled R8 minification & resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`), and added unit coverage in `SecurityHardeningTest.kt`.
 
 ---
 

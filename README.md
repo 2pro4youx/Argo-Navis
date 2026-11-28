@@ -22,7 +22,7 @@
 [![Architecture](https://img.shields.io/badge/Architecture-OEM_Emergency_Layer-orange?style=for-the-badge&logo=androidauto&logoColor=white)](#-system-architecture)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
-[🌐 Showcase Website](website/index.html) • [Overview](#-overview) • [Core Capabilities](#-core-capabilities) • [System Architecture](#-system-architecture) • [Evacuation Flow](#-evacuation-flow) • [Disaster Protocols](#-disaster-specific-safety-protocols) • [Getting Started](#-getting-started) • [Control Room Gateway](#-control-room-gateway--simulator) • [Vision](#-the-vision-for-argonavis)
+[🌐 Showcase Website](website/index.html) • [Overview](#-overview) • [Release Update](#-release-update--security-hardening-firebase-auth--ui-fixes) • [Security Updates](#-security-updates) • [Core Capabilities](#-core-capabilities) • [Cryptographic Tamper-Proofing](#-cryptographic-tamper-proofing) • [System Architecture](#-system-architecture) • [Evacuation Flow](#-evacuation-flow--state-machine) • [Getting Started](#-getting-started) • [Control Room Gateway](#-control-room-gateway--simulator) • [Vision](#-the-vision-for-argonavis)
 
 ---
 
@@ -41,26 +41,40 @@ When a signed, localized disaster alert is verified, **ArgoNavis commandeers the
 5. **Maintains a dead-man's check-in loop**: if the user becomes unresponsive or trapped, it automatically transmits their exact GPS coordinates, battery reserve, and status to local emergency services and rescue command teams.
 
 ---
-## 🚀 Release Update — Wireless Firebase Sync & Stability Fixes
+## 🚀 Release Update — Security Hardening, Firebase Auth & UI Fixes
 
 ### ✨ What's New
-- ☁️ **Zero-IP Wireless Sync (Firebase RTDB):** Added Firebase Realtime Database integration so the Android app and PC control room (`ArgoNavisSimulation.py`) communicate over any Wi-Fi or mobile data network—no LAN IP addresses or USB `adb reverse` setup required.
-- 📱 **One-Tap Firebase Preset:** Added a **Firebase (Default)** quick-select button in the Android app alongside **USB 127.0.0.1** and **Emu 10.0.2.2** for instant switching.
-- 🔄 **Live Gateway Sync:** `ArgoNavisSimulation.py` now automatically pushes active alerts and all-clear signals to Firebase RTDB while syncing live device GPS, battery telemetry, and firmware events (`--firebase` flag, enabled by default).
-- 🛡️ **Direct Boot Compatible:** Uses lightweight HTTPS REST calls in `EventClient.kt`, keeping background alert polling functional even before device unlock.
+- 🔐 **HMAC-First & Replay-Protected Verification:** Moved constant-time HMAC-SHA256 verification and replay protection (`-120s..+60s` UTC window + 100-nonce cache) ahead of device-side signature/telemetry processing so unverified payloads are dropped before any device state or location data is exposed.
+- 🔑 **Environment & Build-Time Config:** Removed hardcoded secrets and Firebase config files; `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` are now injected at build time via `Python File/.env`, `gradle.properties`, or `local.properties` into `BuildConfig` (with `dotenv` support in `ArgoNavisSimulation.py`).
+- 🛡️ **Firebase Anonymous Auth & Scoped Rules:** Added automatic Firebase Anonymous Authentication in `EventClient.kt` paired with UID-scoped `database.rules.json` and `firestore.rules`.
+- 🆔 **Privacy-Preserving Device IDs:** Replaced `Settings.Secure.ANDROID_ID` with persistent, app-scoped random device identifiers (`ar-<model>-<hex>`).
+- 🗺️ **Offline Shelter Resolver & UI Upgrades:** Added `LocalShelterResolver.kt`, a high-contrast **`CALL 112 (SOS)`** button, an **Alert Verification Warning** diagnostic banner in `MainActivity.kt`, and a 30-minute `LockTask` safety timeout (`LOCK_TASK_TIMEOUT`).
+- ⏱️ **Exponential Backoff Polling:** Added jittered exponential backoff (`2s` up to `30s`) in `AlertService.kt` when the gateway is unreachable.
 
 ### 🐛 Bug Fixes
-- 🔧 **Fixed Android Studio APK / Test Build Failure:** Resolved a `compose-bom` version conflict (`2026.02.01` vs `2024.09.03`) between `gradle/libs.versions.toml` and `app/build.gradle.kts` that caused `:app:assembleDebugAndroidTest` tasks to fail.
-- 🔒 **Fixed Control Room Deadlock:** Replaced non-reentrant `threading.Lock()` with `threading.RLock()` and moved Firebase sync calls outside the lock in `ArgoNavisSimulation.py`, fixing unresponsive **Send all-clear** and **Reset demo** buttons.
-- 📡 **Fixed Intermittent Missing Devices & Reset Race:** Added epoch/reset guards to the Firebase sync loop so devices stay consistently visible without restarting the Python server, and stale polls no longer repopulate cleared state after **Reset demo**.
+- 🗺️ **Fixed Map/Panel Overlap in Evacuation UI:** Applied `clipToBounds()` and `weight(0.60f)` / `weight(0.40f)` split constraints in `AlertActivity.kt` and clipping flags on `MapView` in `StreetMap.kt`.
+- 🧹 **Fixed Clean All-Clear Dismissal:** Added `AlertStateHolder` reactive teardown, `onResume` state checks, notification cancellation, and `finishAndRemoveTask()` on `ALL_CLEAR`.
+- 🔧 **Fixed Build & Control Room Stability:** Resolved `compose-bom` version conflicts (`2024.09.03`), `threading.RLock()` deadlocks, and reset race conditions in `ArgoNavisSimulation.py`.
 
 ### ⚡ Quick Start
-1. Install the updated `app-debug.apk` on your Android device (uses **Firebase (Default)** out of the box).
+1. Configure `Python File/.env` (see `Python File/.env.example`) or `local.properties` with your `ARGO_HMAC_SECRET` and Firebase settings, then build/install `app-debug.apk`.
 2. Start the PC control room:
    ```bash
    python "Python File/ArgoNavisSimulation.py" server --port 8000
    ```
 3. Open `http://localhost:8000` in your browser to monitor your device and dispatch alerts wirelessly.
+
+---
+
+## 🛡️ Security Updates
+
+ArgoNavis now enforces a defense-in-depth security model across the Android client, Python gateway, and Firebase backend:
+
+- **Fail-Closed HMAC-SHA256 & Replay Protection:** `CryptoAndGeo.kt` requires a non-empty `BuildConfig.ARGO_HMAC_SECRET` and performs constant-time `MessageDigest.isEqual` verification before parsing or acting on payloads. Both `ACTIVE` alerts and `CLEARED` tokens (`$alertId|CLEARED|$clearTs|$clearNonce`) are checked against a `-120s..+60s` UTC timestamp window and a bounded 100-entry nonce cache (`STALE_ALERT` on replay/skew).
+- **TLS Enforcement & Host Allowlisting:** Release builds disable cleartext HTTP (`cleartextTrafficPermitted="false"` in `network_security_config.xml`) and restrict `EventClient.isAllowedServerUrl()` to allowlisted HTTPS hosts (`10.0.2.2` / `127.0.0.1` HTTP presets are gated behind `BuildConfig.DEBUG`).
+- **UID-Scoped Firebase Rules & Anonymous Auth:** Devices authenticate anonymously with Firebase Auth; `database.rules.json` and `firestore.rules` enforce `auth != null && auth.uid === $uid` on telemetry/events while keeping alert nodes read-only to devices.
+- **Privacy & Kiosk Safeguards:** Removed `ANDROID_ID` tracking in favor of app-scoped random IDs, redacted/bounded event `detail` payloads, enabled R8 minification/resource shrinking for release builds, and added a 30-minute `LockTask` safety cap.
+- **Automated Security Tests:** Added `SecurityHardeningTest.kt` to verify fail-closed HMAC checks, replay window/nonce eviction, and URL allowlisting.
 
 ---
 
@@ -115,20 +129,24 @@ When a signed, localized disaster alert is verified, **ArgoNavis commandeers the
 
 ## 🔐 Cryptographic Tamper-Proofing
 
-To prevent state-sponsored spoofing, malicious hoaxes, or panic-inducing forged alerts, ArgoNavis employs an asymmetric/HMAC signature verification layer prior to executing any device override:
+To prevent state-sponsored spoofing, malicious hoaxes, data leakage, and privacy exposure, ArgoNavis verifies the **HMAC-SHA256** signature and **replay window** *before* any device-level signature confirmation, telemetry emission, or geofence evaluation:
 
 ```mermaid
 flowchart LR
-    GW["📡 Alert Gateway\n(Govt / NDMA / Telecom)"] -->|"JSON Payload + HMAC-SHA256"| Srv["📲 ArgoAlert Foreground Service"]
-    Srv --> Ver{"Verify HMAC Signature"}
-    Ver -->|"❌ Invalid Signature"| Drop["⚠️ Discard Alert\nLog SIGNATURE_FAIL\nPrevent False Alarm"]
-    Ver -->|"✅ Valid Signature"| Geo{"Haversine Geofence\nDistance <= Radius?"}
+    GW["📡 Alert Gateway\n(Govt / NDMA / Telecom)"] -->|"JSON Payload + HMAC-SHA256\n+ Timestamp & Nonce"| Srv["📲 ArgoAlert Foreground Service"]
+    Srv --> Ver{"1. Verify HMAC-SHA256\n(Constant-Time, Fail-Closed)"}
+    Ver -->|"❌ Invalid / Missing Secret"| Drop["⚠️ Drop Immediately\nLog SIGNATURE_FAIL\nNo Device Data Leaked"]
+    Ver -->|"✅ Valid HMAC"| Rep{"2. Replay Check\n(-120s..+60s & 100-Nonce Cache)"}
+    Rep -->|"❌ Stale / Replayed"| Stale["🛑 Discard Payload\nLog STALE_ALERT"]
+    Rep -->|"✅ Fresh Payload"| DevSig["🔐 3. Device Auth & SIGNATURE_OK\n(UID-Scoped Session)"]
+    DevSig --> Geo{"4. Haversine Geofence\nDistance <= Radius?"}
     Geo -->|"❌ Out of Region"| Ign["ℹ️ Ignore Event\nLog OUT_OF_REGION"]
-    Geo -->|"✅ Inside Impact Zone"| Wake["🚨 Trigger Emergency Takeover\nStart Siren & Lock-Task"]
+    Geo -->|"✅ Inside Impact Zone"| Wake["🚨 5. Trigger Emergency Takeover\nStart Siren & Lock-Task"]
 ```
 
-* **Constant-Time Verification**: Prevents timing attacks with constant-time byte comparisons (`MessageDigest.isEqual`).
-* **Cryptographic All-Clear**: The takeover cannot be dismissed by unauthorized entities; it requires a signed `aid|CLEARED` token to gracefully release the device.
+* **HMAC Before Device Signature (Privacy-First):** Unauthenticated or tampered payloads are rejected at Gate 1 before device-level `SIGNATURE_OK` / geofence evaluation or telemetry exposure, preventing data leakage and probing.
+* **Constant-Time Verification & Replay Window:** Prevents timing attacks (`MessageDigest.isEqual`) and replay attacks (`-120s..+60s` UTC skew + bounded 100-nonce cache).
+* **Cryptographic All-Clear:** The takeover cannot be dismissed by unauthorized entities; it requires a signed, timestamped, and nonce-protected `$alertId|CLEARED|$clearTs|$clearNonce` token to gracefully release the device.
 
 ---
 
