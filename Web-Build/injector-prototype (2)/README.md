@@ -64,7 +64,7 @@ When a cryptographically signed, geofenced disaster alert arrives, the app:
 - 🔒 **Fixed Control Room Deadlock & Reset Race:** Replaced non-reentrant `threading.Lock()` with `threading.RLock()` and added epoch/reset guards in `ArgoNavisSimulation.py`.
 
 ### ⚡ Quick Start
-1. Configure `Python File/.env` (see `Python File/.env.example`) or `local.properties` with `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, and `FIREBASE_API_KEY`, then build/install `app-debug.apk`.
+1. Ensure your existing `Python File/.env` (see `Python File/.env.example`) or `local.properties` sets `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, and `FIREBASE_API_KEY` (now strictly enforced with zero fallback keys), then build/install `app-debug.apk`.
 2. Start the PC control room:
    ```bash
    python "Python File/ArgoNavisSimulation.py" server --port 8000
@@ -298,7 +298,7 @@ Content-Type: application/json
 
 The Android application and companion backend now enforce a hardened, fail-closed security architecture:
 
-- 🔑 **Build-Time Secret Injection:** Removed hardcoded `SHARED_SECRET` and `firebase-applet-config.json`. `app/build.gradle.kts` injects `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` into `BuildConfig` from `Python File/.env`, `gradle.properties`, or `local.properties`. `CryptoAndGeo.verifyHmacSha256()` fails closed if the secret is blank.
+- 🔑 **Hardened `.env` Enforcement & Zero Fallback Secrets:** Building on our existing `.env` setup, all hardcoded demo secrets (`SHARED_SECRET`) and committed `firebase-applet-config.json` credentials have been eliminated. `app/build.gradle.kts` strictly injects `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` from `Python File/.env`, `gradle.properties`, or `local.properties` into `BuildConfig`, and `CryptoAndGeo.verifyHmacSha256()` fails closed if the secret is missing.
 - ⏳ **HMAC-First Verification & Replay Protection:** Constant-time HMAC-SHA256 verification (`MessageDigest.isEqual`) runs before device-side signature/telemetry/geofence processing. `CryptoAndGeo.validateTimestampAndNonce()` enforces a `-120s..+60s` UTC skew window and a bounded 100-entry seen-nonce cache on both `ACTIVE` alerts and `CLEARED` tokens (`$alertId|CLEARED|$clearTs|$clearNonce`), emitting `STALE_ALERT` on stale or replayed payloads.
 - 🔥 **Firebase Anonymous Auth & UID-Scoped Rules:** `EventClient.kt` authenticates with Firebase Anonymous Auth; `database.rules.json` and `firestore.rules` restrict `/devices/$uid` and `/events/$uid` reads/writes to `auth != null && auth.uid === $uid` while keeping alert nodes read-only to devices.
 - 🌐 **TLS Enforcement & URL Allowlisting:** `app/src/main/res/xml/network_security_config.xml` sets `cleartextTrafficPermitted="false"` for release builds (`app/src/debug/res/xml/network_security_config.xml` scopes debug cleartext to `10.0.2.2` / `127.0.0.1`), and `EventClient.isAllowedServerUrl()` blocks non-allowlisted or non-HTTPS URLs in release.

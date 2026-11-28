@@ -45,7 +45,7 @@ When a signed, localized disaster alert is verified, **ArgoNavis commandeers the
 
 ### ✨ What's New
 - 🔐 **HMAC-First & Replay-Protected Verification:** Moved constant-time HMAC-SHA256 verification and replay protection (`-120s..+60s` UTC window + 100-nonce cache) ahead of device-side signature/telemetry processing so unverified payloads are dropped before any device state or location data is exposed.
-- 🔑 **Environment & Build-Time Config:** Removed hardcoded secrets and Firebase config files; `ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` are now injected at build time via `Python File/.env`, `gradle.properties`, or `local.properties` into `BuildConfig` (with `dotenv` support in `ArgoNavisSimulation.py`).
+- 🔑 **Locked-Down `.env` & Zero Hardcoded Secrets:** Building on our existing `.env` configuration, all legacy hardcoded fallback secrets and embedded Firebase config files have been purged—`ARGO_HMAC_SECRET`, `ARGO_FIREBASE_URL`, `FIREBASE_API_KEY`, and `ARGO_GATEWAY_HOST` are now strictly sourced from `Python File/.env`, `gradle.properties`, or `local.properties` into `BuildConfig` (enforced via `.gitignore` and `dotenv`) and fail closed if unconfigured.
 - 🛡️ **Firebase Anonymous Auth & Scoped Rules:** Added automatic Firebase Anonymous Authentication in `EventClient.kt` paired with UID-scoped `database.rules.json` and `firestore.rules`.
 - 🆔 **Privacy-Preserving Device IDs:** Replaced `Settings.Secure.ANDROID_ID` with persistent, app-scoped random device identifiers (`ar-<model>-<hex>`).
 - 🗺️ **Offline Shelter Resolver & UI Upgrades:** Added `LocalShelterResolver.kt`, a high-contrast **`CALL 112 (SOS)`** button, an **Alert Verification Warning** diagnostic banner in `MainActivity.kt`, and a 30-minute `LockTask` safety timeout (`LOCK_TASK_TIMEOUT`).
@@ -57,7 +57,7 @@ When a signed, localized disaster alert is verified, **ArgoNavis commandeers the
 - 🔧 **Fixed Build & Control Room Stability:** Resolved `compose-bom` version conflicts (`2024.09.03`), `threading.RLock()` deadlocks, and reset race conditions in `ArgoNavisSimulation.py`.
 
 ### ⚡ Quick Start
-1. Configure `Python File/.env` (see `Python File/.env.example`) or `local.properties` with your `ARGO_HMAC_SECRET` and Firebase settings, then build/install `app-debug.apk`.
+1. Ensure your existing `Python File/.env` (see `Python File/.env.example`) or `local.properties` defines `ARGO_HMAC_SECRET` and Firebase credentials (now strictly required—no fallback secrets remain), then build/install `app-debug.apk`.
 2. Start the PC control room:
    ```bash
    python "Python File/ArgoNavisSimulation.py" server --port 8000
