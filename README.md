@@ -22,7 +22,7 @@
 [![Architecture](https://img.shields.io/badge/Architecture-OEM_Emergency_Layer-orange?style=for-the-badge&logo=androidauto&logoColor=white)](#-system-architecture)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
-[🌐 Showcase Website](website/index.html) • [Overview](#-overview) • [Release Update](#-release-update--security-hardening-firebase-auth--ui-fixes) • [Security Updates](#-security-updates) • [Core Capabilities](#-core-capabilities) • [Cryptographic Tamper-Proofing](#-cryptographic-tamper-proofing) • [System Architecture](#-system-architecture) • [Evacuation Flow](#-evacuation-flow--state-machine) • [Getting Started](#-getting-started) • [Control Room Gateway](#-control-room-gateway--simulator) • [Vision](#-the-vision-for-argonavis)
+[🌐 Showcase Website](https;//argonavis.web.app/) • [Overview](#-overview) • [Release Update](#-release-update--security-hardening-firebase-auth--ui-fixes) • [Security Updates](#-security-updates) • [Core Capabilities](#-core-capabilities) • [Cryptographic Tamper-Proofing](#-cryptographic-tamper-proofing) • [System Architecture](#-system-architecture) • [Evacuation Flow](#-evacuation-flow--state-machine) • [Getting Started](#-getting-started) • [Control Room Gateway](#-control-room-gateway--simulator) • [Vision](#-the-vision-for-argonavis)
 
 ---
 
