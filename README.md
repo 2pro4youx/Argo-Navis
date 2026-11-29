@@ -29,7 +29,7 @@
 
 </div>
 
-> The debug branch has entered end of development. All updates will be made to this branch now.
+> The debug branch and pre alpha branch have entered end of development. All updates will be made to this branch now.
 
 ## 📌 Overview
 
