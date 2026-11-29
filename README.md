@@ -27,7 +27,7 @@
 ---
 
 </div>
-
+> The debug branch has entered end of development. All updates will be made to this branch now.
 ## 📌 Overview
 
 **ArgoNavis** is a life-safety Android emergency override platform engineered to cut through noise, panic, and confusion during natural catastrophes. Traditional disaster push alerts are passive text notifications easily lost among app notifications, muted by Do Not Disturb, or ignored during critical minutes.
