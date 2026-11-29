@@ -50,7 +50,7 @@
 
 ### 1️⃣ Fork & Clone
 ```bash
-git clone https://github.com/<your-username>/Argo-Navis.git
+git clone https://github.com/2pro4youx/Argo-Navis.git
 cd Argo-Navis
 ```
 
