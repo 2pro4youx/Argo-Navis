@@ -1,4 +1,4 @@
-{
+git{
   "hosting": {
     "site": "argonavis",
     "public": "dist",
